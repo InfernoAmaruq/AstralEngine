@@ -8,6 +8,30 @@ dev
 
 - Add `lovr.timer.getDisplayTime`.
 - Add support for atomic floats in shaders.
+- Add `ConvexShape:setScale` and `MeshShape:setScale`.
+- Add `t.graphics.lowpower`.
+- Add `lovr.graphics.getTiming`.
+- Add `Blob:setData`.
+- Add `Blob:clear`.
+- Add support for Pico 4 Ultra controllers.
+- Add `t.headset.hdr` and `lovr.headset.isHDR`.
+- Add `float16` and `int8` `GraphicsFeature`s.
+- Add `i8`, `i8x2`, `u8`, `u8x2`, `sn8`, `sn8x2`, `un8`, `un8x2`, `sn16`, `un16`, and `f16` `DataType`s.
+- Add `sleep` callback to `World:setCallbacks`.
+- Add `linearDamping` and `angularDamping` settings to `lovr.physics.newWorld`.
+- Add getters and setters for `Material` properties.
+- Add `doubleSided` property to `Material`.
+- Add `Model:setMaterial`.
+- Add `shaderDrawParameters` `GraphicsFeature`.
+- Add `OriginType` parameter to `ModelData` node transform accessors.
+- Add `ModelData:getTriangles`.
+- Add `timeBeforeSleep` and `sleepVelocityThreshold` settings to `lovr.physics.newWorld`.
+- Add `lovr.data.compress/decompress`.
+- Add `t.headset.dynamicresolution`.
+- Add `t.headset.compressedfoveation`.
+- Add `readonly` flag to `depth` table in `Pass:setCanvas`.
+- Add `lovr.filedropped` event.
+- Add `lovr.filesystem.exists`.
 
 ### Change
 
@@ -20,6 +44,19 @@ dev
 - Change `lovr.graphics.newFont` to take an `Image` to use for a BMFont atlas.
 - Change `lovr.timer.getDelta/getAverageDelta/getFPS` to return values from the headset when VR is active.
 - Change `Pass:fill` to error unless its argument is nil or a Texture.
+- Change `World:overlapShape` overlap vector to be normalized.
+- Change `World:overlapShape` to contain an extra result for the overlap amount.
+- Change `World:overlapShape` callback return value to a number instead of a boolean.
+- Change `World:overlapShape` to return the closest result when no callback is given.
+- Change `lovr.graphics.newBuffer` to accept fields without names.
+- Change `Font:getLines` wrap parameter to default to no wrap limit.
+- Change `lovr.headset.isVisible` to also return whether the main session is visible, for overlays.
+- Change `lovr.graphics.newMaterial` to also take a `Texture` or an `Image`.
+- Change `uvShift` and `uvScale` material properties to be named `quad`.
+- Change `ModelData` node accessors to return transforms in global space by default.
+- Change `t.headset.mask` to be `false` by default.
+- Change `lovr.filesystem` methods to work with absolute paths (instead of treating them as virtual paths).
+- Change `lovr.filesystem.getSource` to always return an absolute path.
 
 ### Fix
 
@@ -31,11 +68,36 @@ dev
 - Fix possible crash when using graphics module from threads.
 - Fix issues with missing files in zip archives mounted with mountpoints.
 - Fix issues when generating mipmaps for texture views.
+- Fix crash in `lovr.audio.newSource` when decoding invalid sound.
+- Fix `lovr.audio.newAudioMesh` when given a table of `AudioMaterial`.
+- Fix `Pass:cylinder` UVs.
+- Fix `Texture:hasUsage`.
+- Fix `Texture:get/setPixels` default width/height when copying to/from mipmaps.
+- Fix `Buffer:getFormat` to return top-level array stride.
+- Fix memory leak when there are waiting tasks on quit.
+- Fix crash when loading invalid image files in `lovr.graphics.newTexture`.
+- Fix issue with `Font:getLines` not removing trailing whitespace properly.
+- Fix issue where `normalScale` and `occlusionStrength` weren't getting imported from glTF models.
+- Fix distorted audio when 2 sources share an MP3 sound.
+- Fix `Model:get/setBlendShapeWeight` not affecting the correct blend shape.
+- Fix `Pass:drawPart` when view culling is enabled.
+- Fix `Blob:set*` methods to correctly return zero values.
+- Fix `lovr.graphics.newBuffer` not throwing errors properly.
+- Fix issue where exit status was always zero.
+- Fix `World:getTags`.
+- Fix memory leak when creating an invalid `MeshShape`/`ConvexShape`/`TerrainShape`.
+- Fix high CPU usage when using `Channel:push/pop` with a timeout.
+- Fix `CapsuleShape:setRadius`.
+- Fix `World:isCollisionEnabledBetween` when given `nil` tags.
+- Fix `World` memory leak.
+- Fix `Buffer:setData` when setting a table of numbers on a vector array field.
+- Fix race condition in audio thread.
 
 ### Deprecate
 
 - Deprecate `lovr.headset.getTime` (use `lovr.timer.getDisplayTime`).
 - Deprecate `lovr.headset.getDeltaTime` (use `lovr.timer.getDelta`).
+- Deprecate `gpuTime` and `submitTime` fields of `Pass:getStats` (use `lovr.graphics.getTiming`).
 
 ### Remove
 

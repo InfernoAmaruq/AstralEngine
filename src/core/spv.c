@@ -173,7 +173,7 @@ const char* spv_result_to_string(spv_result result) {
     case SPV_INVALID: return "Invalid SPIR-V";
     case SPV_TOO_BIG: return "SPIR-V contains too many types/variables (max ID is 65534)";
     case SPV_UNSUPPORTED_SPEC_CONSTANT_TYPE: return "This type of specialization constant is not supported";
-    case SPV_UNSUPPORTED_DATA_TYPE: return "Struct fields must be square float matrices, float/int/uint vectors, 32 bit numbers, or bools";
+    case SPV_UNSUPPORTED_DATA_TYPE: return "Struct fields must be square float matrices, float/int/uint vectors, 8, 16, or 32 bit numbers, or bools";
     default: return NULL;
   }
 }
@@ -225,8 +225,8 @@ static spv_result spv_parse_decoration(spv_context* spv, const uint32_t* op, spv
   switch (decoration) {
     case 1: spv->cache[id].flag.number = op[3]; break; // SpecID
     case 6: spv->cache[id].type.arrayStride = op[3]; break; // ArrayStride (overrides name)
-    case 24: spv->nonwritable[id / 64] |= (1 << (id % 64)); break; // NonWritable
-    case 25: spv->nonreadable[id / 64] |= (1 << (id % 64)); break; // NonReadable
+    case 24: spv->nonwritable[id / 64] |= (1ull << (id % 64)); break; // NonWritable
+    case 25: spv->nonreadable[id / 64] |= (1ull << (id % 64)); break; // NonReadable
     case 30: spv->cache[id].attribute.location = op[3]; break; // Location
     case 33:
     case 34:
@@ -448,9 +448,9 @@ static spv_result spv_parse_variable(spv_context* spv, const uint32_t* op, spv_i
     }
 
     if (resource->type == SPV_STORAGE_BUFFER) {
-      if (spv->nonwritable[variableId / 64] & (1 << (variableId % 64))) {
+      if (spv->nonwritable[variableId / 64] & (1ull << (variableId % 64))) {
         resource->storageAccess = SPV_ACCESS_READ_ONLY;
-      } else if (spv->nonreadable[variableId / 64] & (1 << (variableId % 64))) {
+      } else if (spv->nonreadable[variableId / 64] & (1ull << (variableId % 64))) {
         resource->storageAccess = SPV_ACCESS_WRITE_ONLY;
       } else {
         resource->storageAccess = SPV_ACCESS_READ_WRITE;
@@ -530,8 +530,9 @@ static spv_result spv_parse_variable(spv_context* spv, const uint32_t* op, spv_i
   }
 
   if (OP_CODE(texelType) == 21) { // OpTypeInt
-    resource->textureFlags |= SPV_TEXTURE_INTEGER;
-    resource->textureFlags |= (texelType[3] == 0 ? SPV_TEXTURE_UNSIGNED : 0);
+    resource->sampleType = texelType[3] ? SPV_I32 : SPV_U32;
+  } else {
+    resource->sampleType = SPV_F32;
   }
 
   switch (type[3]) {
@@ -558,12 +559,31 @@ static spv_result spv_parse_variable(spv_context* spv, const uint32_t* op, spv_i
   }
 
   if (resource->type == SPV_STORAGE_TEXTURE) {
-    if (spv->nonwritable[variableId / 64] & (1 << (variableId % 64))) {
+    if (spv->nonwritable[variableId / 64] & (1ull << (variableId % 64))) {
       resource->storageAccess = SPV_ACCESS_READ_ONLY;
-    } else if (spv->nonreadable[variableId / 64] & (1 << (variableId % 64))) {
+    } else if (spv->nonreadable[variableId / 64] & (1ull << (variableId % 64))) {
       resource->storageAccess = SPV_ACCESS_WRITE_ONLY;
     } else {
       resource->storageAccess = SPV_ACCESS_READ_WRITE;
+    }
+
+    switch (type[8]) {
+      case 0: resource->storageFormat = SPV_FORMAT_NONE; break;
+      case 1: resource->storageFormat = SPV_FORMAT_RGBA32F; break;
+      case 2: resource->storageFormat = SPV_FORMAT_RGBA16F; break;
+      case 3: resource->storageFormat = SPV_FORMAT_R32F; break;
+      case 4: resource->storageFormat = SPV_FORMAT_RGBA8; break;
+      case 6: resource->storageFormat = SPV_FORMAT_RG32F; break;
+      case 7: resource->storageFormat = SPV_FORMAT_RG16F; break;
+      case 8: resource->storageFormat = SPV_FORMAT_RG11B10F; break;
+      case 9: resource->storageFormat = SPV_FORMAT_R16F; break;
+      case 10: resource->storageFormat = SPV_FORMAT_RGBA16; break;
+      case 11: resource->storageFormat = SPV_FORMAT_RGB10A2; break;
+      case 12: resource->storageFormat = SPV_FORMAT_RG16; break;
+      case 13: resource->storageFormat = SPV_FORMAT_RG8; break;
+      case 14: resource->storageFormat = SPV_FORMAT_R16; break;
+      case 15: resource->storageFormat = SPV_FORMAT_R8; break;
+      default: resource->storageFormat = SPV_FORMAT_NONE; break;
     }
   }
 
@@ -713,33 +733,37 @@ static spv_result spv_parse_field(spv_context* spv, const uint32_t* word, spv_fi
     }
   }
 
-  if (OP_CODE(word) == 22 && word[2] == 32) { // OpTypeFloat
-    if (columnCount >= 2 && columnCount <= 4 && componentCount >= 2 && componentCount <= 4) {
-      field->type = SPV_MAT2x2 + (columnCount - 2) * 3 + (componentCount - 2);
-    } else if (columnCount == 1 && componentCount >= 2 && componentCount <= 4) {
-      field->type = SPV_F32x2 + componentCount - 2;
-    } else if (columnCount == 1 && componentCount == 1) {
-      field->type = SPV_F32;
+  if (OP_CODE(word) == 22 && word[2] == 16) { // OpTypeFloat 16-bit
+    if (columnCount == 1 && (componentCount == 1 || componentCount == 2 || componentCount == 4)) {
+      field->type = SPV_F16 + (componentCount / 2);
     } else {
       return SPV_UNSUPPORTED_DATA_TYPE;
     }
-  } else if (OP_CODE(word) == 21 && word[2] == 32) { // OpTypeInteger
-    if (word[3] > 0) { // signed
-      if (columnCount == 1 && componentCount >= 2 && componentCount <= 4) {
-        field->type = SPV_I32x2 + componentCount - 2;
-      } else if (columnCount == 1 && componentCount == 1) {
-        field->type = SPV_I32;
-      } else {
-        return SPV_UNSUPPORTED_DATA_TYPE;
-      }
+  } else if (OP_CODE(word) == 22 && word[2] == 32) { // OpTypeFloat 32-bit
+    if (columnCount >= 2 && columnCount <= 4 && componentCount >= 2 && componentCount <= 4) {
+      field->type = SPV_MAT2x2 + (columnCount - 2) * 3 + (componentCount - 2);
+    } else if (columnCount == 1 && componentCount >= 1 && componentCount <= 4) {
+      field->type = SPV_F32 + (componentCount - 1);
     } else {
-      if (columnCount == 1 && componentCount >= 2 && componentCount <= 4) {
-        field->type = SPV_U32x2 + componentCount - 2;
-      } else if (columnCount == 1 && componentCount == 1) {
-        field->type = SPV_U32;
-      } else {
-        return SPV_UNSUPPORTED_DATA_TYPE;
-      }
+      return SPV_UNSUPPORTED_DATA_TYPE;
+    }
+  } else if (OP_CODE(word) == 21 && word[2] == 8) { // OpTypeInteger 8-bit
+    if (columnCount == 1 && (componentCount == 1 || componentCount == 2 || componentCount == 4)) {
+      field->type = (word[3] > 0 ? SPV_I8 : SPV_U8) + (componentCount / 2);
+    } else {
+      return SPV_UNSUPPORTED_DATA_TYPE;
+    }
+  } else if (OP_CODE(word) == 21 && word[2] == 16) { // OpTypeInteger 16-bit
+    if (columnCount == 1 && (componentCount == 1 || componentCount == 2 || componentCount == 4)) {
+      field->type = (word[3] > 0 ? SPV_I16 : SPV_U16) + (componentCount / 2);
+    } else {
+      return SPV_UNSUPPORTED_DATA_TYPE;
+    }
+  } else if (OP_CODE(word) == 21 && word[2] == 32) { // OpTypeInteger 32-bit
+    if (columnCount == 1 && componentCount >= 1 && componentCount <= 4) {
+      field->type = (word[3] > 0 ? SPV_I32 : SPV_U32) + (componentCount - 1);
+    } else {
+      return SPV_UNSUPPORTED_DATA_TYPE;
     }
   } else if (OP_CODE(word) == 20 && columnCount == 1 && componentCount == 1) { // OpTypeBool
     field->type = SPV_B32;
@@ -747,7 +771,7 @@ static spv_result spv_parse_field(spv_context* spv, const uint32_t* word, spv_fi
     return SPV_UNSUPPORTED_DATA_TYPE;
   }
 
-  field->elementSize = 4 * componentCount * columnCount;
+  field->elementSize = (word[2] / 8) * componentCount * columnCount;
 
   return SPV_OK;
 }

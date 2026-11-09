@@ -1,11 +1,13 @@
 #include "gpu.h"
 #include "lib/webgpu/webgpu.h"
+#include <tincture.h>
 #include <threads.h>
 #include <string.h>
 #include <stdio.h>
 
 struct gpu_buffer {
   WGpuBuffer handle;
+  gpu_buffer_type type;
   void* data;
 };
 
@@ -41,6 +43,7 @@ struct gpu_bundle {
 
 struct gpu_pipeline {
   WGpuObjectBase handle;
+  uint8_t stencilReference;
 };
 
 struct gpu_tally {
@@ -63,6 +66,25 @@ size_t gpu_sizeof_bundle(void) { return sizeof(gpu_bundle); }
 size_t gpu_sizeof_pipeline(void) { return sizeof(gpu_pipeline); }
 size_t gpu_sizeof_tally(void) { return sizeof(gpu_tally); }
 
+// Internals
+
+typedef struct gpu_writeback {
+  struct gpu_writeback* next;
+  gpu_buffer* buffer;
+  uint32_t offset;
+  uint32_t extent;
+} gpu_writeback;
+
+typedef struct gpu_readback {
+  struct gpu_readback* next;
+  WGpuBuffer buffer;
+  gpu_buffer* target;
+  uint32_t offset;
+  uint32_t rowSize;
+  uint32_t rowCount;
+  uint32_t rowStride;
+} gpu_readback;
+
 // State
 
 static thread_local struct {
@@ -79,6 +101,15 @@ static struct {
   uint32_t streamCount;
   uint32_t tick;
   uint32_t lastTickFinished;
+  gpu_writeback* writebacks;
+  gpu_readback* readbacks;
+  struct {
+    WGpuShaderModule shader;
+    WGpuBindGroupLayout bindGroupLayout[2];
+    WGpuPipelineLayout pipelineLayout[2];
+    WGpuRenderPipeline pipeline[2][GPU_FORMAT_COUNT][2];
+    WGpuSampler sampler[2];
+  } blit;
 } state;
 
 // Helpers
@@ -86,19 +117,36 @@ static struct {
 #define COUNTOF(x) (sizeof(x) / sizeof(x[0]))
 #define MIN(a, b) (a < b ? a : b)
 #define MAX(a, b) (a > b ? a : b)
+#define ALIGN(p, n) (((uintptr_t) (p) + (n - 1)) & ~(n - 1))
+
+enum { BLIT_2D, BLIT_3D };
 
 static bool setError(const char* message);
 static WGPU_TEXTURE_FORMAT convertFormat(gpu_texture_format format, bool srgb);
 static WGPU_TEXTURE_VIEW_DIMENSION convertTextureType(gpu_texture_type type);
-static uint32_t getRowSize(gpu_texture_format format, uint32_t width);
+static uint32_t getBytesPerRow(gpu_texture_format format, uint32_t width);
+static uint32_t getRowsPerImage(gpu_texture_format format, uint32_t height);
 static WGpuPipelineConstant* convertShaderFlags(gpu_shader_flag* flags, uint32_t count, char* buffer, size_t capacity);
+static gpu_readback* createReadback(gpu_buffer* target, uint32_t offset, uint32_t rowSize, uint32_t rowCount, uint32_t rowStride);
 
 // Buffer
 
 bool gpu_buffer_init(gpu_buffer* buffer, gpu_buffer_info* info) {
-  if (info->type != GPU_BUFFER_STATIC) {
+  buffer->type = info->type;
+
+  if (info->type == GPU_BUFFER_STATIC) {
+    if (info->pointer) *info->pointer = NULL;
+  } else {
     buffer->data = malloc(info->size);
     if (info->pointer) *info->pointer = buffer->data;
+  }
+
+  // Readback buffers are "shadow" buffers.  They don't have an actual handle, instead we detect
+  // copies to them, create a temporary buffer to copy to, and map it asynchronously.  Once mapped,
+  // the data gets copied to the buffer's CPU pointer and the temporary buffer is destroyed.
+  if (info->type == GPU_BUFFER_DOWNLOAD) {
+    buffer->handle = 0;
+    return true;
   }
 
   static const WGPU_BUFFER_USAGE_FLAGS usages[] = {
@@ -119,10 +167,7 @@ bool gpu_buffer_init(gpu_buffer* buffer, gpu_buffer_info* info) {
       WGPU_BUFFER_USAGE_COPY_DST,
     [GPU_BUFFER_UPLOAD] =
       WGPU_BUFFER_USAGE_COPY_SRC |
-      WGPU_BUFFER_USAGE_COPY_DST,
-    [GPU_BUFFER_DOWNLOAD] =
-      WGPU_BUFFER_USAGE_COPY_DST |
-      WGPU_BUFFER_USAGE_STORAGE
+      WGPU_BUFFER_USAGE_COPY_DST
   };
 
   buffer->handle = wgpu_device_create_buffer(state.device, &(WGpuBufferDescriptor) {
@@ -140,7 +185,8 @@ bool gpu_buffer_init(gpu_buffer* buffer, gpu_buffer_info* info) {
 }
 
 void gpu_buffer_destroy(gpu_buffer* buffer) {
-  wgpu_object_destroy(buffer->handle);
+  if (buffer->handle) wgpu_object_destroy(buffer->handle);
+  free(buffer->data);
 }
 
 gpu_address gpu_buffer_get_address(gpu_buffer* buffer, uint32_t offset) {
@@ -148,8 +194,13 @@ gpu_address gpu_buffer_get_address(gpu_buffer* buffer, uint32_t offset) {
 }
 
 void gpu_buffer_flush(gpu_buffer* buffer, uint32_t offset, uint32_t extent) {
-  if (extent > 0) {
-    wgpu_queue_write_buffer(state.queue, buffer->handle, offset, buffer->data, extent);
+  if (extent > 0 && buffer->type != GPU_BUFFER_DOWNLOAD) {
+    gpu_writeback* writeback = malloc(sizeof(gpu_writeback));
+    writeback->buffer = buffer;
+    writeback->offset = offset;
+    writeback->extent = extent;
+    writeback->next = state.writebacks;
+    state.writebacks = writeback;
   }
 }
 
@@ -181,15 +232,17 @@ bool gpu_texture_init(gpu_texture* texture, gpu_texture_info* info) {
   texture->format = info->format;
   texture->srgb = info->srgb;
 
+  bool transient = info->usage == GPU_TEXTURE_RENDER && !info->srgb;
+
   texture->handle = wgpu_device_create_texture(state.device, &(WGpuTextureDescriptor) {
     .usage =
       ((info->usage & GPU_TEXTURE_RENDER) ? WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT : 0) |
       ((info->usage & GPU_TEXTURE_SAMPLE) ? WGPU_TEXTURE_USAGE_TEXTURE_BINDING : 0) |
       ((info->usage & GPU_TEXTURE_STORAGE) ? WGPU_TEXTURE_USAGE_STORAGE_BINDING : 0) |
       ((info->usage & GPU_TEXTURE_COPY_SRC) ? WGPU_TEXTURE_USAGE_COPY_SRC : 0) |
-      ((info->usage & GPU_TEXTURE_COPY_DST) ? WGPU_TEXTURE_USAGE_COPY_DST : 0) |
-      ((info->usage == GPU_TEXTURE_RENDER) ? WGPU_TEXTURE_USAGE_TRANSIENT_ATTACHMENT : 0) |
-      (info->upload.levelCount > 0 ? WGPU_TEXTURE_USAGE_COPY_DST : 0),
+      ((info->usage & GPU_TEXTURE_COPY_DST) ? WGPU_TEXTURE_USAGE_COPY_DST | WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT : 0) |
+      ((info->usage & GPU_TEXTURE_UPLOAD) ? WGPU_TEXTURE_USAGE_COPY_DST : 0) |
+      (transient ? WGPU_TEXTURE_USAGE_TRANSIENT_ATTACHMENT : 0),
     .dimension = dimensions[info->type],
     .width = info->size[0],
     .height = info->size[1],
@@ -220,8 +273,6 @@ bool gpu_texture_init(gpu_texture* texture, gpu_texture_info* info) {
     return setError("Failed to create texture view");
   }
 
-  // TODO upload, mipgen
-
   return true;
 }
 
@@ -251,6 +302,32 @@ bool gpu_texture_init_view(gpu_texture* texture, gpu_texture_view_info* info) {
 void gpu_texture_destroy(gpu_texture* texture) {
   wgpu_object_destroy(texture->view);
   wgpu_object_destroy(texture->handle);
+}
+
+bool gpu_texture_upload(gpu_texture* texture, gpu_upload_info* info) {
+  uint32_t layers = info->extent[2];
+  uint32_t levels = info->extent[3];
+
+  for (uint32_t i = 0; i < levels; i++) {
+    for (uint32_t j = 0; j < layers; j++) {
+      WGpuTexelCopyTextureInfo destination = {
+        .texture = texture->handle,
+        .mipLevel = i,
+        .origin = { 0, 0, j },
+        .aspect = WGPU_TEXTURE_ASPECT_ALL
+      };
+
+      uint32_t width = MAX(info->extent[0] >> i, 1);
+      uint32_t height = MAX(info->extent[1] >> i, 1);
+
+      uint32_t bytesPerRow = getBytesPerRow(texture->format, width);
+      uint32_t rowsPerImage = getRowsPerImage(texture->format, height);
+
+      wgpu_queue_write_texture(state.queue, &destination, info->layers[i * layers + j], bytesPerRow, rowsPerImage, width, height, 1);
+    }
+  }
+
+  return true;
 }
 
 // Surface
@@ -291,23 +368,20 @@ bool gpu_surface_resize(uint32_t width, uint32_t height) {
 }
 
 bool gpu_surface_acquire(gpu_texture** texture, uint32_t* width, uint32_t* height) {
-  WGpuTexture handle = wgpu_canvas_context_get_current_texture(state.context);
+  state.backbuffer.handle = wgpu_canvas_context_get_current_texture(state.context);
 
-  if (handle != state.backbuffer.handle) {
-    if (state.backbuffer.handle) {
-      wgpu_object_destroy(state.backbuffer.view);
-    }
-
-    state.backbuffer.format = gpu_surface_get_format();
-    state.backbuffer.srgb = true;
-    state.backbuffer.handle = wgpu_canvas_context_get_current_texture(state.context);
-    state.backbuffer.view = wgpu_texture_create_view(state.backbuffer.handle, &(WGpuTextureViewDescriptor) {
-      .format = convertFormat(state.backbuffer.format, true),
-      .dimension = WGPU_TEXTURE_VIEW_DIMENSION_2D,
-      .mipLevelCount = 1,
-      .arrayLayerCount = 1
-    });
+  if (state.backbuffer.view) {
+    wgpu_object_destroy(state.backbuffer.view);
   }
+
+  state.backbuffer.format = gpu_surface_get_format();
+  state.backbuffer.srgb = true;
+  state.backbuffer.view = wgpu_texture_create_view(state.backbuffer.handle, &(WGpuTextureViewDescriptor) {
+    .format = convertFormat(state.backbuffer.format, true),
+    .dimension = WGPU_TEXTURE_VIEW_DIMENSION_2D,
+    .mipLevelCount = 1,
+    .arrayLayerCount = 1
+  });
 
   *texture = &state.backbuffer;
   *width = wgpu_texture_width(state.backbuffer.handle);
@@ -388,26 +462,17 @@ bool gpu_layout_init(gpu_layout* layout, gpu_layout_info* info) {
     [GPU_SLOT_TREE] = WGPU_BIND_GROUP_LAYOUT_TYPE_INVALID // Not supported
   };
 
-  static const WGPU_BUFFER_BINDING_TYPE bufferTypes[] = {
-    [GPU_SLOT_UNIFORM_BUFFER] = WGPU_BUFFER_BINDING_TYPE_UNIFORM,
-    [GPU_SLOT_STORAGE_BUFFER] = WGPU_BUFFER_BINDING_TYPE_STORAGE,
-    [GPU_SLOT_UNIFORM_BUFFER_DYNAMIC] = WGPU_BUFFER_BINDING_TYPE_UNIFORM,
-    [GPU_SLOT_STORAGE_BUFFER_DYNAMIC] = WGPU_BUFFER_BINDING_TYPE_STORAGE
+  static const WGPU_STORAGE_TEXTURE_ACCESS storageAccesses[] = {
+    [GPU_READ_ONLY] = WGPU_STORAGE_TEXTURE_ACCESS_READ_ONLY,
+    [GPU_WRITE_ONLY] = WGPU_STORAGE_TEXTURE_ACCESS_WRITE_ONLY,
+    [GPU_READ_WRITE] = WGPU_STORAGE_TEXTURE_ACCESS_READ_WRITE
   };
 
-  /*
   static const WGPU_TEXTURE_SAMPLE_TYPE sampleTypes[] = {
     [GPU_SAMPLE_FLOAT] = WGPU_TEXTURE_SAMPLE_TYPE_FLOAT,
     [GPU_SAMPLE_INT] = WGPU_TEXTURE_SAMPLE_TYPE_SINT,
     [GPU_SAMPLE_UINT] = WGPU_TEXTURE_SAMPLE_TYPE_UINT
   };
-  */
-
-  static const WGPU_STORAGE_TEXTURE_ACCESS storageTextureAccesses[] = {
-    [GPU_READ_ONLY] = WGPU_STORAGE_TEXTURE_ACCESS_READ_ONLY,
-    [GPU_WRITE_ONLY] = WGPU_STORAGE_TEXTURE_ACCESS_WRITE_ONLY,
-    [GPU_READ_WRITE] = WGPU_STORAGE_TEXTURE_ACCESS_READ_WRITE
-   };
 
   gpu_slot* slot = info->slots;
   WGpuBindGroupLayoutEntry entries[32];
@@ -423,32 +488,36 @@ bool gpu_layout_init(gpu_layout* layout, gpu_layout_info* info) {
 
     switch (info->slots[i].type) {
       case GPU_SLOT_UNIFORM_BUFFER_DYNAMIC:
-      case GPU_SLOT_STORAGE_BUFFER_DYNAMIC:
         entries[i].layout.buffer.hasDynamicOffset = true;
         /* fallthrough */
       case GPU_SLOT_UNIFORM_BUFFER:
+        entries[i].layout.buffer.type = WGPU_BUFFER_BINDING_TYPE_UNIFORM;
+        break;
+
+      case GPU_SLOT_STORAGE_BUFFER_DYNAMIC:
+        entries[i].layout.buffer.hasDynamicOffset = true;
+        /* fallthrough */
       case GPU_SLOT_STORAGE_BUFFER:
-        entries[i].layout.buffer.type = bufferTypes[slot->type];
+        entries[i].layout.buffer.type = info->slots[i].storageAccess == GPU_READ_ONLY ?
+          WGPU_BUFFER_BINDING_TYPE_READ_ONLY_STORAGE :
+          WGPU_BUFFER_BINDING_TYPE_STORAGE;
         break;
 
       case GPU_SLOT_TEXTURE_WITH_SAMPLER:
         break;
 
-      // FIXME need more metadata
       case GPU_SLOT_SAMPLED_TEXTURE:
-        entries[i].layout.texture.sampleType = WGPU_TEXTURE_SAMPLE_TYPE_FLOAT;
-        entries[i].layout.texture.viewDimension = WGPU_TEXTURE_VIEW_DIMENSION_2D;
-        entries[i].layout.texture.multisampled = false;
+        entries[i].layout.texture.sampleType = sampleTypes[slot->sampleType];
+        entries[i].layout.texture.viewDimension = convertTextureType(slot->textureType);
+        entries[i].layout.texture.multisampled = slot->multisampled;
         break;
 
-      // FIXME need more metadata
       case GPU_SLOT_STORAGE_TEXTURE:
-        entries[i].layout.storageTexture.access = storageTextureAccesses[info->slots[i].access];
-        entries[i].layout.storageTexture.format = WGPU_TEXTURE_FORMAT_INVALID;
-        entries[i].layout.storageTexture.viewDimension = WGPU_TEXTURE_VIEW_DIMENSION_2D;
+        entries[i].layout.storageTexture.access = storageAccesses[info->slots[i].storageAccess];
+        entries[i].layout.storageTexture.format = convertFormat(slot->storageFormat, false);
+        entries[i].layout.storageTexture.viewDimension = convertTextureType(slot->textureType);
         break;
 
-      // FIXME need more metadata
       case GPU_SLOT_SAMPLER:
         entries[i].layout.sampler.type = WGPU_SAMPLER_BINDING_TYPE_FILTERING;
         break;
@@ -474,7 +543,23 @@ void gpu_layout_destroy(gpu_layout* layout) {
 // Shader
 
 bool gpu_shader_init(gpu_shader* shader, gpu_shader_info* info) {
-  // TODO shader compilation
+  for (uint32_t i = 0; i < info->stageCount; i++) {
+    char* wgsl;
+
+    if (!spirv_to_wgsl(info->stages[i].code, info->stages[i].length / 4, &wgsl)) {
+      for (uint32_t j = 0; j < i; j++) {
+        wgpu_object_destroy(shader->handles[j]);
+      }
+      setError(wgsl);
+      free(wgsl);
+      return false;
+    }
+
+    WGpuShaderModuleDescriptor descriptor = { .code = wgsl };
+    shader->handles[i] = wgpu_device_create_shader_module(state.device, &descriptor);
+    wgpu_object_set_label(shader->handles[i], info->label);
+    free(wgsl);
+  }
 
   uint32_t layoutCount = 0;
   WGpuBindGroupLayout layouts[4];
@@ -482,7 +567,7 @@ bool gpu_shader_init(gpu_shader* shader, gpu_shader_info* info) {
     layouts[layoutCount++] = info->layouts[i]->handle;
   }
 
-  shader->pipelineLayout = wgpu_device_create_pipeline_layout(state.device, layouts, layoutCount);
+  shader->pipelineLayout = wgpu_device_create_pipeline_layout(state.device, layouts, layoutCount, info->pushConstantSize);
 
   if (!shader->pipelineLayout) {
     return setError("Failed to create pipeline layout");
@@ -562,11 +647,19 @@ bool gpu_pipeline_init_graphics(gpu_pipeline* pipeline, gpu_pipeline_info* info,
   };
 
   static const WGPU_VERTEX_FORMAT attributeTypes[] = {
+    [GPU_TYPE_I8] = WGPU_VERTEX_FORMAT_SINT8,
+    [GPU_TYPE_I8x2] = WGPU_VERTEX_FORMAT_SINT8X2,
     [GPU_TYPE_I8x4] = WGPU_VERTEX_FORMAT_SINT8X4,
+    [GPU_TYPE_U8] = WGPU_VERTEX_FORMAT_UINT8,
+    [GPU_TYPE_U8x2] = WGPU_VERTEX_FORMAT_UINT8X2,
     [GPU_TYPE_U8x4] = WGPU_VERTEX_FORMAT_UINT8X4,
+    [GPU_TYPE_SN8] = WGPU_VERTEX_FORMAT_SNORM8,
+    [GPU_TYPE_SN8x2] = WGPU_VERTEX_FORMAT_SNORM8X2,
     [GPU_TYPE_SN8x4] = WGPU_VERTEX_FORMAT_SNORM8X4,
+    [GPU_TYPE_UN8] = WGPU_VERTEX_FORMAT_UNORM8,
+    [GPU_TYPE_UN8x2] = WGPU_VERTEX_FORMAT_UNORM8X2,
     [GPU_TYPE_UN8x4] = WGPU_VERTEX_FORMAT_UNORM8X4,
-    [GPU_TYPE_SN10x3] = WGPU_VERTEX_FORMAT_UNORM10_10_10_2, // TODO
+    [GPU_TYPE_SN10x3] = WGPU_VERTEX_FORMAT_SNORM10_10_10_2,
     [GPU_TYPE_UN10x3] = WGPU_VERTEX_FORMAT_UNORM10_10_10_2,
     [GPU_TYPE_I16] = WGPU_VERTEX_FORMAT_SINT16,
     [GPU_TYPE_I16x2] = WGPU_VERTEX_FORMAT_SINT16X2,
@@ -574,8 +667,10 @@ bool gpu_pipeline_init_graphics(gpu_pipeline* pipeline, gpu_pipeline_info* info,
     [GPU_TYPE_U16] = WGPU_VERTEX_FORMAT_UINT16,
     [GPU_TYPE_U16x2] = WGPU_VERTEX_FORMAT_UINT16X2,
     [GPU_TYPE_U16x4] = WGPU_VERTEX_FORMAT_UINT16X4,
+    [GPU_TYPE_SN16] = WGPU_VERTEX_FORMAT_SNORM16,
     [GPU_TYPE_SN16x2] = WGPU_VERTEX_FORMAT_SNORM16X2,
     [GPU_TYPE_SN16x4] = WGPU_VERTEX_FORMAT_SNORM16X4,
+    [GPU_TYPE_UN16] = WGPU_VERTEX_FORMAT_UNORM16,
     [GPU_TYPE_UN16x2] = WGPU_VERTEX_FORMAT_UNORM16X2,
     [GPU_TYPE_UN16x4] = WGPU_VERTEX_FORMAT_UNORM16X4,
     [GPU_TYPE_I32] = WGPU_VERTEX_FORMAT_SINT32,
@@ -586,6 +681,7 @@ bool gpu_pipeline_init_graphics(gpu_pipeline* pipeline, gpu_pipeline_info* info,
     [GPU_TYPE_U32x2] = WGPU_VERTEX_FORMAT_UINT32X2,
     [GPU_TYPE_U32x3] = WGPU_VERTEX_FORMAT_UINT32X3,
     [GPU_TYPE_U32x4] = WGPU_VERTEX_FORMAT_UINT32X4,
+    [GPU_TYPE_F16] = WGPU_VERTEX_FORMAT_FLOAT16,
     [GPU_TYPE_F16x2] = WGPU_VERTEX_FORMAT_FLOAT16X2,
     [GPU_TYPE_F16x4] = WGPU_VERTEX_FORMAT_FLOAT16X4,
     [GPU_TYPE_F32] = WGPU_VERTEX_FORMAT_FLOAT32,
@@ -766,6 +862,7 @@ bool gpu_pipeline_init_graphics(gpu_pipeline* pipeline, gpu_pipeline_info* info,
   }
 
   pipeline->handle = wgpu_device_create_render_pipeline(state.device, &pipelineInfo);
+  pipeline->stencilReference = info->stencil.value;
 
   free(constants);
 
@@ -785,6 +882,10 @@ bool gpu_pipeline_init_compute(gpu_pipeline* pipeline, gpu_compute_pipeline_info
 
   char buffer[1024];
   WGpuPipelineConstant* constants = convertShaderFlags(info->flags, info->flagCount, buffer, sizeof(buffer));
+
+  if (info->flagCount > 0 && !constants) {
+    return setError("Too many shader flags");
+  }
 
   pipeline->handle = wgpu_device_create_compute_pipeline(state.device, shader, entry, layout, constants, (int) info->flagCount);
 
@@ -834,11 +935,8 @@ void gpu_tally_destroy(gpu_tally* tally) {
 gpu_stream* gpu_stream_begin(const char* label) {
   if (state.streamCount >= COUNTOF(state.streams)) return NULL;
   gpu_stream* stream = &state.streams[state.streamCount++];
-
-  stream->commands = wgpu_device_create_command_encoder(state.device, NULL);
-
+  stream->commands = wgpu_device_create_command_encoder_simple(state.device);
   wgpu_object_set_label(stream->commands, label);
-
   return stream;
 }
 
@@ -880,14 +978,14 @@ void gpu_render_begin(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writ
 
   WGpuRenderPassDepthStencilAttachment depth = {
     .view = canvas->depth.texture ? canvas->depth.texture->view : 0,
-    .depthLoadOp = canvas->depth.texture ? loadOps[canvas->depth.load] : WGPU_LOAD_OP_UNDEFINED,
-    .depthStoreOp = canvas->depth.texture ? storeOps[canvas->depth.save] : WGPU_STORE_OP_UNDEFINED,
+    .depthLoadOp = canvas->depth.texture && !canvas->depth.readonly ? loadOps[canvas->depth.load] : WGPU_LOAD_OP_UNDEFINED,
+    .depthStoreOp = canvas->depth.texture && !canvas->depth.readonly ? storeOps[canvas->depth.save] : WGPU_STORE_OP_UNDEFINED,
     .depthClearValue = canvas->depth.clear,
-    .depthReadOnly = false,
-    .stencilLoadOp = stencil ? loadOps[canvas->depth.stencilLoad] : WGPU_LOAD_OP_UNDEFINED,
-    .stencilStoreOp = stencil ? storeOps[canvas->depth.stencilSave] : WGPU_STORE_OP_UNDEFINED,
+    .depthReadOnly = canvas->depth.readonly,
+    .stencilLoadOp = stencil && !canvas->depth.readonly ? loadOps[canvas->depth.stencilLoad] : WGPU_LOAD_OP_UNDEFINED,
+    .stencilStoreOp = stencil && !canvas->depth.readonly ? storeOps[canvas->depth.stencilSave] : WGPU_STORE_OP_UNDEFINED,
     .stencilClearValue = 0,
-    .stencilReadOnly = false
+    .stencilReadOnly = canvas->depth.readonly
   };
 
   WGpuRenderPassDescriptor info = {
@@ -908,7 +1006,7 @@ void gpu_render_begin(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writ
   stream->pass = wgpu_command_encoder_begin_render_pass(stream->commands, &info);
 }
 
-void gpu_render_end(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writes* timestamps) {
+void gpu_render_end(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writes* timestamps, int32_t* offsets, uint32_t offsetCount) {
   wgpu_render_pass_encoder_end(stream->pass);
   stream->pass = 0;
 }
@@ -941,11 +1039,15 @@ void gpu_set_scissor(gpu_stream* stream, uint32_t scissor[4]) {
 }
 
 void gpu_push_constants(gpu_stream* stream, gpu_shader* shader, void* data, uint32_t size) {
-  wgpu_encoder_set_immediate_data(stream->pass, 0, data, size);
+  wgpu_encoder_set_immediates(stream->pass, 0, data, size);
 }
 
 void gpu_bind_pipeline(gpu_stream* stream, gpu_pipeline* pipeline, gpu_pipeline_type type) {
   wgpu_encoder_set_pipeline(stream->pass, pipeline->handle);
+
+  if (type == GPU_PIPELINE_GRAPHICS) {
+    wgpu_render_pass_encoder_set_stencil_reference(stream->pass, pipeline->stencilReference);
+  }
 }
 
 void gpu_bind_bundles(gpu_stream* stream, gpu_shader* shader, gpu_bundle** bundles, uint32_t first, uint32_t count, uint32_t* dynamicOffsets, uint32_t dynamicOffsetCount) {
@@ -959,8 +1061,9 @@ void gpu_bind_bundles(gpu_stream* stream, gpu_shader* shader, gpu_bundle** bundl
 
 void gpu_bind_vertex_buffers(gpu_stream* stream, gpu_buffer** buffers, uint32_t* offsets, uint32_t first, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
-    uint64_t size = wgpu_buffer_size(buffers[i]->handle) - offsets[i];
-    wgpu_render_pass_encoder_set_vertex_buffer(stream->pass, first + i, buffers[i]->handle, offsets[i], size);
+    uint32_t offset = offsets ? offsets[i] : 0;
+    uint64_t size = wgpu_buffer_size(buffers[i]->handle) - offset;
+    wgpu_render_pass_encoder_set_vertex_buffer(stream->pass, first + i, buffers[i]->handle, offset, size);
   }
 }
 
@@ -1004,7 +1107,12 @@ void gpu_compute_indirect(gpu_stream* stream, gpu_buffer* buffer, uint32_t offse
 }
 
 void gpu_copy_buffers(gpu_stream* stream, gpu_buffer* src, gpu_buffer* dst, uint32_t srcOffset, uint32_t dstOffset, uint32_t extent) {
-  wgpu_command_encoder_copy_buffer_to_buffer(stream->commands, src->handle, srcOffset, dst->handle, dstOffset, extent);
+  if (dst->type == GPU_BUFFER_DOWNLOAD) {
+    gpu_readback* readback = createReadback(dst, dstOffset, extent, 1, 0);
+    wgpu_command_encoder_copy_buffer_to_buffer(stream->commands, src->handle, srcOffset, readback->buffer, 0, extent);
+  } else {
+    wgpu_command_encoder_copy_buffer_to_buffer(stream->commands, src->handle, srcOffset, dst->handle, dstOffset, extent);
+  }
 }
 
 void gpu_copy_textures(gpu_stream* stream, gpu_texture* src, gpu_texture* dst, uint32_t srcOffset[4], uint32_t dstOffset[4], uint32_t extent[3]) {
@@ -1025,11 +1133,11 @@ void gpu_copy_textures(gpu_stream* stream, gpu_texture* src, gpu_texture* dst, u
   wgpu_command_encoder_copy_texture_to_texture(stream->commands, &srcRegion, &dstRegion, extent[0], extent[1], extent[2]);
 }
 
-void gpu_copy_buffer_texture(gpu_stream* stream, gpu_buffer* src, gpu_texture* dst, uint32_t srcOffset, uint32_t dstOffset[4], uint32_t extent[3]) {
+void gpu_copy_buffer_texture(gpu_stream* stream, gpu_buffer* src, gpu_texture* dst, uint32_t srcOffset, uint32_t dstOffset[4], uint32_t extent[3], uint32_t texelsPerRow) {
   WGpuTexelCopyBufferInfo srcRegion = {
     .offset = srcOffset,
-    .bytesPerRow = getRowSize(dst->format, extent[0]),
-    .rowsPerImage = extent[1],
+    .bytesPerRow = ALIGN(getBytesPerRow(dst->format, extent[0]), 256),
+    .rowsPerImage = getRowsPerImage(dst->format, extent[1]),
     .buffer = src->handle
   };
 
@@ -1051,18 +1159,34 @@ void gpu_copy_texture_buffer(gpu_stream* stream, gpu_texture* src, gpu_buffer* d
     .aspect = WGPU_TEXTURE_ASPECT_ALL
   };
 
+  uint32_t rowSize = getBytesPerRow(src->format, extent[0]);
+  uint32_t rowCount = getRowsPerImage(src->format, extent[1]);
+  uint32_t rowStride = ALIGN(rowSize, 256);
+
   WGpuTexelCopyBufferInfo dstRegion = {
-    .offset = dstOffset,
-    .bytesPerRow = getRowSize(src->format, extent[0]),
-    .rowsPerImage = extent[1],
-    .buffer = dst->handle
+    .bytesPerRow = rowStride,
+    .rowsPerImage = rowCount
   };
+
+  if (dst->type == GPU_BUFFER_DOWNLOAD) {
+    gpu_readback* readback = createReadback(dst, dstOffset, rowSize, rowCount, rowStride);
+    dstRegion.buffer = readback->buffer;
+    dstRegion.offset = 0;
+  } else {
+    dstRegion.buffer = dst->handle;
+    dstRegion.offset = dstOffset;
+  }
 
   wgpu_command_encoder_copy_texture_to_buffer(stream->commands, &srcRegion, &dstRegion, extent[0], extent[1], extent[2]);
 }
 
 void gpu_copy_tally_buffer(gpu_stream* stream, gpu_tally* src, gpu_buffer* dst, uint32_t srcIndex, uint32_t dstOffset, uint32_t count) {
-  wgpu_command_encoder_resolve_query_set(stream->commands, src->handle, srcIndex, count, dst->handle, dstOffset);
+  if (dst->type == GPU_BUFFER_DOWNLOAD) {
+    gpu_readback* readback = createReadback(dst, dstOffset, count * 8, 1, 0);
+    wgpu_command_encoder_resolve_query_set(stream->commands, src->handle, srcIndex, count, readback->buffer, 0);
+  } else {
+    wgpu_command_encoder_resolve_query_set(stream->commands, src->handle, srcIndex, count, dst->handle, dstOffset);
+  }
 }
 
 void gpu_clear_buffer(gpu_stream* stream, gpu_buffer* buffer, uint32_t offset, uint32_t size, uint32_t value) {
@@ -1070,7 +1194,41 @@ void gpu_clear_buffer(gpu_stream* stream, gpu_buffer* buffer, uint32_t offset, u
 }
 
 void gpu_clear_texture(gpu_stream* stream, gpu_texture* texture, float value[4], uint32_t layer, uint32_t layerCount, uint32_t level, uint32_t levelCount) {
-  // TODO
+  layerCount = layerCount == ~0u ? wgpu_texture_depth_or_array_layers(texture->handle) - layer : layerCount;
+  levelCount = levelCount == ~0u ? wgpu_texture_mip_level_count(texture->handle) - level : levelCount;
+
+  for (uint32_t i = 0; i < levelCount; i++) {
+    for (uint32_t j = 0; j < layerCount; j++) {
+      WGpuTextureView view = wgpu_texture_create_view(texture->handle, &(WGpuTextureViewDescriptor) {
+        .format = convertFormat(texture->format, texture->srgb),
+        .dimension = WGPU_TEXTURE_VIEW_DIMENSION_2D,
+        .baseMipLevel = level + i,
+        .mipLevelCount = 1,
+        .baseArrayLayer = layer + j,
+        .arrayLayerCount = 1
+      });
+
+      WGpuRenderPassColorAttachment attachment = {
+        .view = view,
+        .depthSlice = -1,
+        .loadOp = WGPU_LOAD_OP_CLEAR,
+        .storeOp = WGPU_STORE_OP_STORE,
+        .clearValue.r = value[0],
+        .clearValue.g = value[1],
+        .clearValue.b = value[2],
+        .clearValue.a = value[3]
+      };
+
+      WGpuRenderPassEncoder pass = wgpu_command_encoder_begin_render_pass(stream->commands, &(WGpuRenderPassDescriptor) {
+        .numColorAttachments = 1,
+        .colorAttachments = &attachment,
+        .depthStencilAttachment = { 0 }
+      });
+
+      wgpu_render_pass_encoder_end(pass);
+      wgpu_object_destroy(view);
+    }
+  }
 }
 
 void gpu_clear_tally(gpu_stream* stream, gpu_tally* tally, uint32_t index, uint32_t count) {
@@ -1078,7 +1236,205 @@ void gpu_clear_tally(gpu_stream* stream, gpu_tally* tally, uint32_t index, uint3
 }
 
 void gpu_blit(gpu_stream* stream, gpu_texture* src, gpu_texture* dst, uint32_t srcOffset[4], uint32_t dstOffset[4], uint32_t srcExtent[3], uint32_t dstExtent[3], gpu_filter filter) {
-  // TODO
+  int type = src->type == GPU_TEXTURE_3D ? BLIT_3D : BLIT_2D;
+
+  if (!state.blit.shader) {
+    const char* code = ""
+      "struct VertexOutput {\n"
+      "  @builtin(position) position: vec4f,\n"
+      "  @location(0) uv: vec2f,\n"
+      "}\n"
+      "\n"
+      "struct Uniforms {\n"
+      "  srcOffset: vec2f,\n"
+      "  srcExtent: vec2f,\n"
+      "  srcW: f32,\n"
+      "}\n"
+      "\n"
+      "var<immediate> u: Uniforms;\n"
+      "\n"
+      "@vertex\n"
+      "fn vertex(@builtin(vertex_index) VertexIndex: u32) -> VertexOutput {\n"
+      "  let x = -1f + f32((VertexIndex & 1u) << 2u);\n"
+      "  let y = -1f + f32((VertexIndex & 2u) << 1u);\n"
+      "  var output: VertexOutput;\n"
+      "  output.position = vec4f(x, -y, 1f, 1f);\n"
+      "  output.uv = vec2f(x, y) * .5 + .5;\n"
+      "  return output;\n"
+      "}\n"
+      "\n"
+      "@group(0) @binding(0) var texture2d: texture_2d<f32>;\n"
+      "@group(0) @binding(1) var texture3d: texture_3d<f32>;\n"
+      "@group(0) @binding(2) var texture_sampler: sampler;\n"
+      "\n"
+      "@fragment\n"
+      "fn fragment2d(input: VertexOutput) -> @location(0) vec4f {\n"
+      "  let uv = u.srcOffset + u.srcExtent * input.uv;\n"
+      "  return textureSample(texture2d, texture_sampler, uv);\n"
+      "}\n"
+      "\n"
+      "@fragment\n"
+      "fn fragment3d(input: VertexOutput) -> @location(0) vec4f {\n"
+      "  let uv = u.srcOffset + u.srcExtent * input.uv;\n"
+      "  return textureSample(texture3d, texture_sampler, vec3f(uv, u.srcW));\n"
+      "}\n";
+
+    state.blit.shader = wgpu_device_create_shader_module(state.device, &(WGpuShaderModuleDescriptor) {
+      .code = code
+    });
+  }
+
+  if (!state.blit.bindGroupLayout[type]) {
+    WGpuBindGroupLayoutEntry entries[] = {
+      {
+        .binding = type == BLIT_2D ? 0 : 1,
+        .visibility = WGPU_SHADER_STAGE_FRAGMENT,
+        .type = WGPU_BIND_GROUP_LAYOUT_TYPE_TEXTURE,
+        .layout.texture.sampleType = WGPU_TEXTURE_SAMPLE_TYPE_FLOAT,
+        .layout.texture.viewDimension = type == BLIT_2D ? WGPU_TEXTURE_VIEW_DIMENSION_2D : WGPU_TEXTURE_VIEW_DIMENSION_3D
+      },
+      {
+        .binding = 2,
+        .visibility = WGPU_SHADER_STAGE_FRAGMENT,
+        .type = WGPU_BIND_GROUP_LAYOUT_TYPE_SAMPLER,
+        .layout.sampler.type = WGPU_SAMPLER_BINDING_TYPE_FILTERING
+      }
+    };
+
+    state.blit.bindGroupLayout[type] = wgpu_device_create_bind_group_layout(state.device, entries, COUNTOF(entries));
+    state.blit.pipelineLayout[type] = wgpu_device_create_pipeline_layout(state.device, &state.blit.bindGroupLayout[type], 1, 24);
+  }
+
+  if (!state.blit.sampler[filter]) {
+    state.blit.sampler[filter] = wgpu_device_create_sampler(state.device, &(WGpuSamplerDescriptor) {
+      .minFilter = filter == GPU_FILTER_NEAREST ? WGPU_FILTER_MODE_NEAREST : WGPU_FILTER_MODE_LINEAR,
+      .magFilter = filter == GPU_FILTER_NEAREST ? WGPU_FILTER_MODE_NEAREST : WGPU_FILTER_MODE_LINEAR,
+      .mipmapFilter = WGPU_MIPMAP_FILTER_MODE_NEAREST,
+      .addressModeU = WGPU_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = WGPU_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeW = WGPU_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .maxAnisotropy = 1.f
+    });
+  }
+
+  if (!state.blit.pipeline[type][dst->format][dst->srgb]) {
+    state.blit.pipeline[type][dst->format][dst->srgb] = wgpu_device_create_render_pipeline(state.device, &(WGpuRenderPipelineDescriptor) {
+      .vertex = {
+        .module = state.blit.shader,
+        .entryPoint = "vertex"
+      },
+      .primitive = {
+        .topology = WGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        .frontFace = WGPU_FRONT_FACE_CW,
+        .cullMode = WGPU_CULL_MODE_NONE
+      },
+      .multisample = {
+        .count = 1,
+        .mask = ~0u
+      },
+      .fragment = {
+        .module = state.blit.shader,
+        .entryPoint = type == BLIT_2D ? "fragment2d" : "fragment3d",
+        .numTargets = 1,
+        .targets = &(WGpuColorTargetState) {
+          .format = convertFormat(dst->format, dst->srgb),
+          .blend.color.operation = WGPU_BLEND_OPERATION_DISABLED,
+          .blend.alpha.operation = WGPU_BLEND_OPERATION_DISABLED,
+          .writeMask = WGPU_COLOR_WRITE_ALL
+        }
+      },
+      .layout = state.blit.pipelineLayout[type]
+    });
+  }
+
+  uint32_t srcWidth = MAX(wgpu_texture_width(src->handle) >> srcOffset[3], 1);
+  uint32_t srcHeight = MAX(wgpu_texture_height(src->handle) >> srcOffset[3], 1);
+  uint32_t srcDepth = type == BLIT_2D ? 1 : MAX(wgpu_texture_depth_or_array_layers(src->handle) >> srcOffset[3], 1);
+
+  uint32_t dstWidth = MAX(wgpu_texture_width(dst->handle) >> dstOffset[3], 1);
+  uint32_t dstHeight = MAX(wgpu_texture_height(dst->handle) >> dstOffset[3], 1);
+  bool fullscreen = dstOffset[0] == 0 && dstOffset[1] == 0 && dstExtent[0] == dstWidth && dstExtent[1] == dstHeight;
+
+  // UV rect
+  float uniforms[5] = {
+    (float) srcOffset[0] / srcWidth,
+    (float) srcOffset[1] / srcHeight,
+    (float) srcExtent[0] / srcWidth,
+    (float) srcExtent[1] / srcHeight,
+    0.f
+  };
+
+  WGpuTextureView srcView3D = 0;
+
+  if (type == BLIT_3D) {
+    srcView3D = wgpu_texture_create_view(src->handle, &(WGpuTextureViewDescriptor) {
+      .format = convertFormat(src->format, src->srgb),
+      .dimension = WGPU_TEXTURE_VIEW_DIMENSION_3D,
+      .baseMipLevel = srcOffset[3],
+      .baseArrayLayer = 0,
+      .mipLevelCount = 1,
+      .arrayLayerCount = 1
+    });
+  }
+
+  for (uint32_t i = 0; i < dstExtent[2]; i++) {
+    WGpuTextureView srcView = type == BLIT_3D ? srcView3D : wgpu_texture_create_view(src->handle, &(WGpuTextureViewDescriptor) {
+      .format = convertFormat(src->format, src->srgb),
+      .dimension = WGPU_TEXTURE_VIEW_DIMENSION_2D,
+      .baseMipLevel = srcOffset[3],
+      .baseArrayLayer = srcOffset[2] + i,
+      .mipLevelCount = 1,
+      .arrayLayerCount = 1
+    });
+
+    WGpuTextureView dstView = wgpu_texture_create_view(dst->handle, &(WGpuTextureViewDescriptor) {
+      .format = convertFormat(dst->format, dst->srgb),
+      .dimension = dst->type == GPU_TEXTURE_3D ? WGPU_TEXTURE_VIEW_DIMENSION_3D : WGPU_TEXTURE_VIEW_DIMENSION_2D,
+      .baseMipLevel = dstOffset[3],
+      .baseArrayLayer = dst->type == GPU_TEXTURE_3D ? 0 : dstOffset[2] + i,
+      .mipLevelCount = 1,
+      .arrayLayerCount = 1
+    });
+
+    WGpuBindGroupEntry bindings[] = {
+      { .binding = type == BLIT_2D ? 0 : 1, .resource = srcView },
+      { .binding = 2, .resource = state.blit.sampler[filter] }
+    };
+
+    WGpuBindGroup bindGroup = wgpu_device_create_bind_group(state.device, state.blit.bindGroupLayout[type], bindings, COUNTOF(bindings));
+
+    // per-slice z coordinate to sample from
+    if (type == BLIT_3D) {
+      uniforms[4] = (srcOffset[2] + srcExtent[2] * ((float) i + .5f) / dstExtent[2]) / srcDepth;
+    }
+
+    WGpuRenderPassColorAttachment attachment = {
+      .view = dstView,
+      .depthSlice = dst->type == GPU_TEXTURE_3D ? dstOffset[2] + i : -1,
+      .loadOp = fullscreen ? WGPU_LOAD_OP_CLEAR : WGPU_LOAD_OP_LOAD,
+      .storeOp = WGPU_STORE_OP_STORE
+    };
+
+    WGpuRenderPassEncoder pass = wgpu_command_encoder_begin_render_pass(stream->commands, &(WGpuRenderPassDescriptor) {
+      .numColorAttachments = 1,
+      .colorAttachments = &attachment,
+      .depthStencilAttachment = { 0 }
+    });
+
+    wgpu_render_pass_encoder_set_pipeline(pass, state.blit.pipeline[type][dst->format][dst->srgb]);
+    wgpu_render_pass_encoder_set_bind_group(pass, 0, bindGroup, NULL, 0);
+    wgpu_encoder_set_immediates(pass, 0, uniforms, sizeof(uniforms));
+    wgpu_render_pass_encoder_set_viewport(pass, dstOffset[0], dstOffset[1], dstExtent[0], dstExtent[1], 0.f, 1.f);
+    wgpu_render_pass_encoder_set_scissor_rect(pass, (uint32_t) dstOffset[0], (uint32_t) dstOffset[1], (uint32_t) dstExtent[0], (uint32_t) dstExtent[1]);
+    wgpu_render_pass_encoder_draw(pass, 3, 1, 0, 0);
+    wgpu_render_pass_encoder_end(pass);
+
+    wgpu_object_destroy(bindGroup);
+    if (type == BLIT_2D) wgpu_object_destroy(srcView);
+    wgpu_object_destroy(dstView);
+  }
+
+  wgpu_object_destroy(srcView3D);
 }
 
 void gpu_build_tree(gpu_stream* stream, gpu_tree* tree, gpu_build_info* info) {
@@ -1112,14 +1468,55 @@ bool gpu_init(gpu_config* config) {
     return setError("WebGPU is not supported");
   }
 
-  state.adapter = navigator_gpu_request_adapter_sync_simple();
+  WGpuRequestAdapterOptions options = {
+    .powerPreference = config->lowPower ? WGPU_POWER_PREFERENCE_LOW_POWER : WGPU_POWER_PREFERENCE_HIGH_PERFORMANCE
+  };
+
+  state.adapter = navigator_gpu_request_adapter_sync(&options);
 
   if (!state.adapter) {
     return setError("No WebGPU adapter available");
   }
 
-  state.device = wgpu_adapter_request_device_sync_simple(state.adapter);
+  WGPU_FEATURES_BITFIELD supports = wgpu_adapter_get_features(state.adapter);
+
+  state.device = wgpu_adapter_request_device_sync(state.adapter, &(WGpuDeviceDescriptor) {
+    .requiredFeatures =
+      WGPU_FEATURE_CORE_FEATURES_AND_LIMITS |
+      ((supports & WGPU_FEATURE_DEPTH_CLIP_CONTROL) ? WGPU_FEATURE_DEPTH_CLIP_CONTROL : 0) |
+      ((supports & WGPU_FEATURE_DEPTH32FLOAT_STENCIL8) ? WGPU_FEATURE_DEPTH32FLOAT_STENCIL8 : 0) |
+      ((supports & WGPU_FEATURE_TEXTURE_COMPRESSION_BC) ? WGPU_FEATURE_TEXTURE_COMPRESSION_BC : 0) |
+      ((supports & WGPU_FEATURE_TEXTURE_COMPRESSION_ASTC) ? WGPU_FEATURE_TEXTURE_COMPRESSION_ASTC : 0) |
+      ((supports & WGPU_FEATURE_TIMESTAMP_QUERY) ? WGPU_FEATURE_TIMESTAMP_QUERY : 0) |
+      ((supports & WGPU_FEATURE_INDIRECT_FIRST_INSTANCE) ? WGPU_FEATURE_INDIRECT_FIRST_INSTANCE : 0) |
+      ((supports & WGPU_FEATURE_SHADER_F16) ? WGPU_FEATURE_SHADER_F16 : 0) |
+      ((supports & WGPU_FEATURE_RG11B10UFLOAT_RENDERABLE) ? WGPU_FEATURE_RG11B10UFLOAT_RENDERABLE : 0) |
+      ((supports & WGPU_FEATURE_BGRA8UNORM_STORAGE) ? WGPU_FEATURE_BGRA8UNORM_STORAGE : 0) |
+      ((supports & WGPU_FEATURE_FLOAT32_FILTERABLE) ? WGPU_FEATURE_FLOAT32_FILTERABLE : 0) |
+      ((supports & WGPU_FEATURE_FLOAT32_BLENDABLE) ? WGPU_FEATURE_FLOAT32_BLENDABLE : 0) |
+      ((supports & WGPU_FEATURE_CLIP_DISTANCES) ? WGPU_FEATURE_CLIP_DISTANCES : 0) |
+      ((supports & WGPU_FEATURE_SUBGROUPS) ? WGPU_FEATURE_SUBGROUPS : 0) |
+      ((supports & WGPU_FEATURE_TEXTURE_FORMATS_TIER1) ? WGPU_FEATURE_TEXTURE_FORMATS_TIER1 : 0) |
+      ((supports & WGPU_FEATURE_TEXTURE_FORMATS_TIER2) ? WGPU_FEATURE_TEXTURE_FORMATS_TIER2 : 0),
+    // 16 vertex attributes, 1 for point size, and 2 for clip distances, when supported
+    .requiredLimits.maxInterStageShaderVariables = 16 + 1 + (supports & WGPU_FEATURE_CLIP_DISTANCES ? 2 : 0)
+  });
+
   state.queue = wgpu_device_get_queue(state.device);
+
+  if (config->device) {
+    WGpuAdapterInfo info;
+    wgpu_adapter_get_info(state.adapter, &info);
+    config->device->discrete = false;
+    config->device->deviceId = 0;
+    config->device->vendorId = 0;
+    strncpy(config->device->deviceName, info.description, sizeof(config->device->deviceName));
+    config->device->deviceName[sizeof(config->device->deviceName) - 1] = '\0';
+    config->device->renderer = "WebGPU";
+    config->device->subgroupSize = info.subgroupMaxSize;
+    config->device->timestampOffset = 0;
+    config->device->timestampScale = 1e-9;
+  }
 
   if (config->features) {
     config->features->textureBC = wgpu_device_supports_feature(state.device, WGPU_FEATURE_TEXTURE_COMPRESSION_BC);
@@ -1132,10 +1529,19 @@ bool gpu_init(gpu_config* config) {
     config->features->indirectDrawFirstInstance = wgpu_device_supports_feature(state.device, WGPU_FEATURE_INDIRECT_FIRST_INSTANCE);
     config->features->packedBuffers = false;
     config->features->shaderDebug = false;
+    config->features->subgroupVote = false;
+    config->features->subgroupArithmetic = false;
+    config->features->subgroupBallot = false;
+    config->features->subgroupShuffle = false;
+    config->features->subgroupShuffleRelative = false;
+    config->features->subgroupClustered = false;
+    config->features->subgroupQuad = false;
+    config->features->float32AtomicAdd = false;
     config->features->float64 = false;
+    config->features->float16 = wgpu_device_supports_feature(state.device, WGPU_FEATURE_SHADER_F16);
     config->features->int64 = false;
     config->features->int16 = false;
-    config->features->atomicFloatAdd = false;
+    config->features->int8 = false;
 
     config->features->formats[GPU_FORMAT_R8][0] = GPU_FEATURE_SAMPLE | GPU_FEATURE_RENDER | GPU_FEATURE_BLIT;
     config->features->formats[GPU_FORMAT_RG8][0] = GPU_FEATURE_SAMPLE | GPU_FEATURE_RENDER | GPU_FEATURE_BLIT;
@@ -1272,10 +1678,9 @@ bool gpu_init(gpu_config* config) {
     config->limits->workgroupSize[2] = supported.maxComputeWorkgroupSizeZ;
     config->limits->totalWorkgroupSize = supported.maxComputeInvocationsPerWorkgroup;
     config->limits->computeSharedMemory = supported.maxComputeWorkgroupStorageSize;
-    config->limits->pushConstantSize = 0;
+    config->limits->pushConstantSize = supported.maxImmediateSize;
     config->limits->indirectDrawCount = 1;
     config->limits->instances = ~0u;
-    config->limits->timestampPeriod = 1.f;
     config->limits->anisotropy = 16.f;
     config->limits->pointSize = 1.f;
   }
@@ -1284,16 +1689,50 @@ bool gpu_init(gpu_config* config) {
 }
 
 void gpu_destroy(void) {
+  for (uint32_t i = 0; i < 2; i++) {
+    wgpu_object_destroy(state.blit.bindGroupLayout[i]);
+    wgpu_object_destroy(state.blit.pipelineLayout[i]);
+    for (uint32_t j = 0; j < GPU_FORMAT_COUNT; j++) {
+      for (uint32_t k = 0; k < 2; k++) {
+        if (state.blit.pipeline[i][j][k]) {
+          wgpu_object_destroy(state.blit.pipeline[i][j][k]);
+        }
+      }
+    }
+  }
+
+  wgpu_object_destroy(state.blit.sampler[0]);
+  wgpu_object_destroy(state.blit.sampler[1]);
+  wgpu_object_destroy(state.blit.shader);
   wgpu_object_destroy(state.device);
   memset(&state, 0, sizeof(state));
 }
 
 char* gpu_get_error(void) {
-  return NULL;
+  return thread.error;
 }
 
 bool gpu_get_memory_info(uint64_t* budget, uint64_t* usage) {
   return false;
+}
+
+static void onReadback(WGpuBuffer buffer, void* userdata, WGPU_MAP_MODE_FLAGS mode, double_int53_t offset, double_int53_t extent) {
+  gpu_readback* readback = userdata;
+
+  uint32_t srcCursor = 0;
+  uint32_t dstCursor = 0;
+  if (wgpu_buffer_get_mapped_range(readback->buffer, 0, WGPU_MAX_SIZE) >= 0) {
+    for (uint32_t i = 0; i < readback->rowCount; i++) {
+      void* dst = (char*) readback->target->data + readback->offset + dstCursor;
+      wgpu_buffer_read_mapped_range(readback->buffer, 0, srcCursor, dst, readback->rowSize);
+      srcCursor += readback->rowStride;
+      dstCursor += readback->rowSize;
+    }
+  }
+
+  wgpu_buffer_unmap(readback->buffer);
+  wgpu_object_destroy(readback->buffer);
+  free(readback);
 }
 
 static void onSubmittedWorkDone(WGpuQueue queue, void* userdata) {
@@ -1308,8 +1747,24 @@ bool gpu_submit(gpu_stream** streams, uint32_t count, uint32_t tick) {
     commandBuffers[i] = wgpu_command_encoder_finish(streams[i]->commands);
   }
 
+  while (state.writebacks) {
+    gpu_writeback* writeback = state.writebacks;
+    wgpu_queue_write_buffer(state.queue, writeback->buffer->handle, writeback->offset, (char*) writeback->buffer->data + writeback->offset, writeback->extent);
+    gpu_writeback* next = writeback->next;
+    free(writeback);
+    state.writebacks = next;
+  }
+
   wgpu_queue_submit_multiple_and_destroy(state.queue, commandBuffers, count);
+
+  while (state.readbacks) {
+    gpu_readback* readback = state.readbacks;
+    wgpu_buffer_map_async(readback->buffer, onReadback, readback, WGPU_MAP_MODE_READ, 0, WGPU_MAX_SIZE);
+    state.readbacks = readback->next;
+  }
+
   wgpu_queue_set_on_submitted_work_done_callback(state.queue, onSubmittedWorkDone, (void*) (uintptr_t) tick);
+
   state.streamCount = 0;
   return true;
 }
@@ -1397,7 +1852,7 @@ static WGPU_TEXTURE_VIEW_DIMENSION convertTextureType(gpu_texture_type type) {
   return types[type];
 }
 
-static uint32_t getRowSize(gpu_texture_format format, uint32_t width) {
+static uint32_t getBytesPerRow(gpu_texture_format format, uint32_t width) {
   switch (format) {
     case GPU_FORMAT_R8:
       return width;
@@ -1428,11 +1883,20 @@ static uint32_t getRowSize(gpu_texture_format format, uint32_t width) {
     case GPU_FORMAT_RGBA32F:
       return width * 16;
     case GPU_FORMAT_BC1:
+      return ((width + 3) / 4) * 8;
     case GPU_FORMAT_BC2:
+      return ((width + 3) / 4) * 16;
     case GPU_FORMAT_BC3:
-    case GPU_FORMAT_BC4U: case GPU_FORMAT_BC4S:
-    case GPU_FORMAT_BC5U: case GPU_FORMAT_BC5S:
-    case GPU_FORMAT_BC6UF: case GPU_FORMAT_BC6SF:
+      return ((width + 3) / 4) * 16;
+    case GPU_FORMAT_BC4U:
+    case GPU_FORMAT_BC4S:
+      return ((width + 3) / 4) * 8;
+    case GPU_FORMAT_BC5U:
+    case GPU_FORMAT_BC5S:
+      return ((width + 3) / 4) * 16;
+    case GPU_FORMAT_BC6UF:
+    case GPU_FORMAT_BC6SF:
+      return ((width + 3) / 4) * 16;
     case GPU_FORMAT_BC7:
       return ((width + 3) / 4) * 16;
     case GPU_FORMAT_ASTC_4x4:
@@ -1467,6 +1931,36 @@ static uint32_t getRowSize(gpu_texture_format format, uint32_t width) {
   }
 }
 
+static uint32_t getRowsPerImage(gpu_texture_format format, uint32_t height) {
+  switch (format) {
+    case GPU_FORMAT_BC1:
+    case GPU_FORMAT_BC2:
+    case GPU_FORMAT_BC3:
+    case GPU_FORMAT_BC4U:
+    case GPU_FORMAT_BC4S:
+    case GPU_FORMAT_BC5U:
+    case GPU_FORMAT_BC5S:
+    case GPU_FORMAT_BC6UF:
+    case GPU_FORMAT_BC6SF:
+    case GPU_FORMAT_BC7: return (height + 3) / 4;
+    case GPU_FORMAT_ASTC_4x4: return (height + 3) / 4;
+    case GPU_FORMAT_ASTC_5x4: return (height + 3) / 4;
+    case GPU_FORMAT_ASTC_5x5: return (height + 4) / 5;
+    case GPU_FORMAT_ASTC_6x5: return (height + 4) / 5;
+    case GPU_FORMAT_ASTC_6x6: return (height + 5) / 6;
+    case GPU_FORMAT_ASTC_8x5: return (height + 4) / 5;
+    case GPU_FORMAT_ASTC_8x6: return (height + 5) / 6;
+    case GPU_FORMAT_ASTC_8x8: return (height + 7) / 8;
+    case GPU_FORMAT_ASTC_10x5: return (height + 4) / 5;
+    case GPU_FORMAT_ASTC_10x6: return (height + 5) / 6;
+    case GPU_FORMAT_ASTC_10x8: return (height + 7) / 8;
+    case GPU_FORMAT_ASTC_10x10: return (height + 9) / 10;
+    case GPU_FORMAT_ASTC_12x10: return (height + 9) / 10;
+    case GPU_FORMAT_ASTC_12x12: return (height + 11) / 12;
+    default: return height;
+  }
+}
+
 static WGpuPipelineConstant* convertShaderFlags(gpu_shader_flag* flags, uint32_t count, char* buffer, size_t capacity) {
   WGpuPipelineConstant* constants = NULL;
   char* cursor = buffer;
@@ -1498,4 +1992,19 @@ static WGpuPipelineConstant* convertShaderFlags(gpu_shader_flag* flags, uint32_t
   }
 
   return constants;
+}
+
+static gpu_readback* createReadback(gpu_buffer* target, uint32_t offset, uint32_t rowSize, uint32_t rowCount, uint32_t rowStride) {
+  gpu_readback* readback = malloc(sizeof(gpu_readback));
+  uint32_t size = rowCount * MAX(rowStride, rowSize);
+  WGPU_BUFFER_USAGE_FLAGS usage = WGPU_BUFFER_USAGE_COPY_DST | WGPU_BUFFER_USAGE_MAP_READ;
+  readback->buffer = wgpu_device_create_buffer(state.device, &(WGpuBufferDescriptor) { .size = size, .usage = usage });
+  readback->offset = offset;
+  readback->target = target;
+  readback->rowSize = rowSize;
+  readback->rowCount = rowCount;
+  readback->rowStride = rowStride;
+  readback->next = state.readbacks;
+  state.readbacks = readback;
+  return readback;
 }

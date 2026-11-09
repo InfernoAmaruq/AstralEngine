@@ -48,7 +48,7 @@ void lovrModelDataAllocate(ModelData* model) {
   ModelMetadata* meta = &model->meta;
 
   size_t totalSize = 0;
-  size_t sizes[17];
+  size_t sizes[18];
   size_t alignment = 8;
   totalSize += sizes[0] = ALIGN(meta->meshCount * sizeof(ModelMesh), alignment);
   totalSize += sizes[1] = ALIGN(meta->materialCount * sizeof(ModelMaterial), alignment);
@@ -61,12 +61,13 @@ void lovrModelDataAllocate(ModelData* model) {
   totalSize += sizes[8] = ALIGN(meta->keyframeDataCount * sizeof(float), alignment);
   totalSize += sizes[9] = ALIGN(meta->jointCount * 16 * sizeof(float), alignment);
   totalSize += sizes[10] = ALIGN(meta->jointCount * sizeof(uint32_t), alignment);
-  totalSize += sizes[11] = ALIGN(meta->charCount * sizeof(char), alignment);
-  totalSize += sizes[12] = ALIGN(meta->blendShapeCount * sizeof(uint32_t), alignment);
-  totalSize += sizes[13] = ALIGN(meta->animationCount * sizeof(uint32_t), alignment);
-  totalSize += sizes[14] = ALIGN(meta->materialCount * sizeof(uint32_t), alignment);
-  totalSize += sizes[15] = ALIGN(meta->nodeCount * sizeof(uint32_t), alignment);
-  totalSize += sizes[16] = ALIGN(meta->commentLength, alignment);
+  totalSize += sizes[11] = ALIGN(meta->nodeCount * 16 * sizeof(float), alignment);
+  totalSize += sizes[12] = ALIGN(meta->charCount * sizeof(char), alignment);
+  totalSize += sizes[13] = ALIGN(meta->blendShapeCount * sizeof(uint32_t), alignment);
+  totalSize += sizes[14] = ALIGN(meta->animationCount * sizeof(uint32_t), alignment);
+  totalSize += sizes[15] = ALIGN(meta->materialCount * sizeof(uint32_t), alignment);
+  totalSize += sizes[16] = ALIGN(meta->nodeCount * sizeof(uint32_t), alignment);
+  totalSize += sizes[17] = ALIGN(meta->commentLength, alignment);
 
   size_t offset = 0;
   char* p = lovrCalloc(totalSize);
@@ -82,12 +83,13 @@ void lovrModelDataAllocate(ModelData* model) {
   meta->keyframeData = (float*) (p + offset), offset += sizes[8];
   meta->inverseBindMatrices = (float*) (p + offset), offset += sizes[9];
   meta->joints = (uint32_t*) (p + offset), offset += sizes[10];
-  meta->chars = (char*) (p + offset), offset += sizes[11];
-  meta->blendShapeLookup = (uint32_t*) (p + offset), offset += sizes[12];
-  meta->animationLookup = (uint32_t*) (p + offset), offset += sizes[13];
-  meta->materialLookup = (uint32_t*) (p + offset), offset += sizes[14];
-  meta->nodeLookup = (uint32_t*) (p + offset), offset += sizes[15];
-  meta->comment = (char*) (p + offset), offset += sizes[16];
+  meta->globalTransforms = (float*) (p + offset), offset += sizes[11];
+  meta->chars = (char*) (p + offset), offset += sizes[12];
+  meta->blendShapeLookup = (uint32_t*) (p + offset), offset += sizes[13];
+  meta->animationLookup = (uint32_t*) (p + offset), offset += sizes[14];
+  meta->materialLookup = (uint32_t*) (p + offset), offset += sizes[15];
+  meta->nodeLookup = (uint32_t*) (p + offset), offset += sizes[16];
+  meta->comment = (char*) (p + offset), offset += sizes[17];
 
   model->vertices = meta->vertexCount > 0 ? lovrMalloc(meta->vertexCount * sizeof(ModelVertex)) : NULL;
   model->indices = meta->indexCount > 0 ? lovrMalloc(meta->indexCount * meta->indexSize) : NULL;
@@ -111,8 +113,7 @@ void lovrModelDataAllocate(ModelData* model) {
     meta->materials[i] = (ModelMaterial) {
       .color = { 1.f, 1.f, 1.f, 1.f },
       .glow = { 0.f, 0.f, 0.f, 1.f },
-      .uvShift = { 0.f, 0.f },
-      .uvScale = { 1.f, 1.f },
+      .quad = { 0.f, 0.f, 1.f, 1.f },
       .metalness = 1.f,
       .roughness = 1.f,
       .clearcoat = 0.f,
@@ -134,6 +135,8 @@ void lovrModelDataAllocate(ModelData* model) {
     vec3_set(meta->nodes[i].transform.translation, 0.f, 0.f, 0.f);
     quat_identity(meta->nodes[i].transform.rotation);
     vec3_set(meta->nodes[i].transform.scale, 1.f, 1.f, 1.f);
+    meta->nodes[i].globalTransform = meta->globalTransforms + 16 * i;
+    mat4_identity(meta->nodes[i].globalTransform);
     meta->nodes[i].hasMatrix = false;
     meta->nodes[i].child = ~0u;
     meta->nodes[i].sibling = ~0u;
@@ -148,6 +151,27 @@ void lovrModelDataAllocate(ModelData* model) {
   meta->bounds[3] = -FLT_MAX;
   meta->bounds[4] = FLT_MAX;
   meta->bounds[5] = -FLT_MAX;
+}
+
+static void setGlobalTransform(ModelMetadata* meta, uint32_t nodeIndex) {
+  ModelNode* node = &meta->nodes[nodeIndex];
+
+  if (node->parent != ~0u) {
+    mat4_init(node->globalTransform, meta->nodes[node->parent].globalTransform);
+  }
+
+  if (node->hasMatrix) {
+    mat4_mul(node->globalTransform, node->transform.matrix);
+  } else {
+    float matrix[16];
+    float* S = node->transform.scale;
+    mat4_scale(mat4_fromPose(matrix, node->transform.translation, node->transform.rotation), S[0], S[1], S[2]);
+    mat4_mul(node->globalTransform, matrix);
+  }
+
+  for (uint32_t i = node->child; i != ~0u; i = meta->nodes[i].sibling) {
+    setGlobalTransform(meta, i);
+  }
 }
 
 bool lovrModelDataFinalize(ModelData* model) {
@@ -166,6 +190,8 @@ bool lovrModelDataFinalize(ModelData* model) {
       }
     }
   }
+
+  setGlobalTransform(&model->meta, model->meta.rootNode);
 
   for (uint32_t i = 0; i < meta->blendShapeCount; i++) {
     const char* name = meta->blendShapes[i].name;
@@ -190,22 +216,8 @@ bool lovrModelDataFinalize(ModelData* model) {
   return true;
 }
 
-static void collectVertices(ModelData* model, uint32_t nodeIndex, float** vertices, uint32_t** indices, uint32_t* baseIndex, float* parentTransform) {
+static void collectVertices(ModelData* model, uint32_t nodeIndex, float** vertices, uint32_t** indices, uint32_t* baseIndex) {
   ModelNode* node = &model->meta.nodes[nodeIndex];
-
-  float m[16];
-  mat4_init(m, parentTransform);
-
-  if (node->hasMatrix) {
-    mat4_mul(m, node->transform.matrix);
-  } else {
-    float* T = node->transform.translation;
-    float* R = node->transform.rotation;
-    float* S = node->transform.scale;
-    mat4_translate(m, T[0], T[1], T[2]);
-    mat4_rotateQuat(m, R);
-    mat4_scale(m, S[0], S[1], S[2]);
-  }
 
   if (node->mesh != ~0u) {
     ModelMesh* mesh = &model->meta.meshes[node->mesh];
@@ -214,7 +226,7 @@ static void collectVertices(ModelData* model, uint32_t nodeIndex, float** vertic
 
     for (uint32_t i = 0; i < mesh->vertexCount; i++, vertex++) {
       float v[3] = { vertex->position.x, vertex->position.y, vertex->position.z };
-      vec3_init(*vertices, mat4_mulPoint(m, v));
+      vec3_init(*vertices, mat4_mulPoint(node->globalTransform, v));
       *vertices += 3;
     }
 
@@ -253,7 +265,7 @@ static void collectVertices(ModelData* model, uint32_t nodeIndex, float** vertic
   }
 
   for (uint32_t i = node->child; i != ~0u; i = model->meta.nodes[i].sibling) {
-    collectVertices(model, i, vertices, indices, baseIndex, m);
+    collectVertices(model, i, vertices, indices, baseIndex);
   }
 }
 
@@ -283,24 +295,61 @@ void lovrModelDataGetTriangles(ModelData* model, float** vertices, uint32_t** in
   if (indices) *indices = indexData;
 
   uint32_t baseIndex = 0;
-  collectVertices(model, model->meta.rootNode, &positions, &indexData, &baseIndex, (float[16]) MAT4_IDENTITY);
+  collectVertices(model, model->meta.rootNode, &positions, &indexData, &baseIndex);
 }
 
-static void boundingBoxHelper(ModelMetadata* meta, uint32_t nodeIndex, float* parentTransform) {
-  ModelNode* node = &meta->nodes[nodeIndex];
+void lovrModelDataGetMeshTriangles(ModelData* model, uint32_t meshIndex, float* transform, float** vertices, uint32_t** indices, uint32_t* vertexCount, uint32_t* indexCount) {
+  ModelMesh* mesh = &model->meta.meshes[meshIndex];
 
-  float m[16];
-  mat4_init(m, parentTransform);
+  *vertexCount = mesh->vertexCount;
+  *indexCount = 0;
 
-  if (node->hasMatrix) {
-    mat4_mul(m, node->transform.matrix);
-  } else {
-    float* T = node->transform.translation;
-    float* R = node->transform.rotation;
-    float* S = node->transform.scale;
-    mat4_fromPose(m, T, R);
-    mat4_scale(m, S[0], S[1], S[2]);
+  for (uint32_t i = 0; i < mesh->partCount; i++) {
+    if (mesh->parts[i].mode == DRAW_TRIANGLE_LIST) {
+      *indexCount += mesh->parts[i].count;
+    }
   }
+
+  *vertices = lovrMalloc(*vertexCount * 3 * sizeof(float));
+  *indices = lovrMalloc(*indexCount * sizeof(uint32_t));
+
+  ModelVertex* vertex = model->vertices + mesh->vertexOffset;
+  for (uint32_t i = 0; i < mesh->vertexCount; i++, vertex++) {
+    mat4_mulPoint(transform, vec3_init(*vertices + 3 * i, &vertex->position.x));
+  }
+
+  uint32_t index = 0;
+  ModelPart* part = mesh->parts;
+  for (uint32_t p = 0; p < mesh->partCount; p++, part++) {
+    if (part->mode != DRAW_TRIANGLE_LIST) {
+      continue;
+    }
+
+    if (mesh->indexCount > 0) {
+      if (model->meta.indexSize == 4) {
+        uint32_t* indexData = (uint32_t*) model->indices + mesh->indexOffset + part->start;
+        for (uint32_t i = 0; i < part->count; i++, index++) {
+          (*indices)[index] = indexData[i] + part->baseVertex;
+        }
+      } else if (model->meta.indexSize == 2) {
+        uint16_t* indexData = (uint16_t*) model->indices + mesh->indexOffset + part->start;
+        for (uint32_t i = 0; i < part->count; i++, index++) {
+          (*indices)[index] = (uint32_t) indexData[i] + part->baseVertex;
+        }
+      } else {
+        lovrUnreachable();
+      }
+    } else {
+      for (uint32_t i = 0; i < part->count; i++, index++) {
+        (*indices)[index] = i;
+      }
+    }
+  }
+}
+
+static void boundingBoxHelper(ModelMetadata* meta, uint32_t nodeIndex) {
+  ModelNode* node = &meta->nodes[nodeIndex];
+  mat4 m = node->globalTransform;
 
   if (node->mesh != ~0u) {
     ModelMesh* mesh = &meta->meshes[node->mesh];
@@ -343,13 +392,13 @@ static void boundingBoxHelper(ModelMetadata* meta, uint32_t nodeIndex, float* pa
   }
 
   for (uint32_t i = node->child; i != ~0u; i = meta->nodes[i].sibling) {
-    boundingBoxHelper(meta, i, m);
+    boundingBoxHelper(meta, i);
   }
 }
 
 void lovrModelMetadataGetBoundingBox(ModelMetadata* meta, float box[6]) {
   if (meta->bounds[1] < meta->bounds[0]) {
-    boundingBoxHelper(meta, meta->rootNode, (float[16]) MAT4_IDENTITY);
+    boundingBoxHelper(meta, meta->rootNode);
   }
 
   memcpy(box, meta->bounds, sizeof(meta->bounds));

@@ -18,6 +18,7 @@
 #include <math.h>
 #include <threads.h>
 #include <stdatomic.h>
+#include <assert.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,10 +30,12 @@
 
 #define MAX_PIPELINES 8192
 #define MAX_TALLIES 255
+#define MATERIAL_BLOCK_SIZE 256
 #define TRANSFORM_STACK_SIZE 16
 #define PIPELINE_STACK_SIZE 8
 #define MAX_SHADER_RESOURCES 32
 #define MAX_CUSTOM_ATTRIBUTES 10
+#define MATERIAL_STRIDE ALIGN(sizeof(MaterialData), state.limits.uniformBufferAlign)
 #define FLOAT_BITS(f) ((union { float f; uint32_t u; }) { f }).u
 
 typedef struct {
@@ -114,8 +117,11 @@ typedef struct {
   gpu_slot_type type;
   gpu_phase phase;
   gpu_cache cache;
-  uint8_t textureFlags;
   uint8_t storageAccess;
+  uint8_t storageFormat;
+  uint8_t textureType;
+  uint8_t textureFlags;
+  uint8_t sampleType;
   uint16_t fieldCount;
   DataField* format;
 } ShaderResource;
@@ -174,25 +180,49 @@ struct Shader {
 };
 
 typedef struct {
+  uint32_t next;
+  uint32_t tick;
+} MaterialNode;
+
+typedef struct {
   void* next;
-  void* pointer;
-  Material* materials;
-  gpu_buffer* buffer;
-  gpu_bundle_pool* bundlePool;
-  gpu_bundle* bundles;
   uint32_t head;
   uint32_t tail;
+  MaterialNode nodes[MATERIAL_BLOCK_SIZE];
+  gpu_buffer* buffer;
+  void* bufferPointer;
+  gpu_bundle_pool* bundlePool;
+  gpu_bundle* bundles;
 } MaterialBlock;
+
+typedef struct {
+  float color[4];
+  float glow[4];
+  float quad[4];
+  float sdfRange[2];
+  float metalness;
+  float roughness;
+  float clearcoat;
+  float clearcoatRoughness;
+  float occlusionStrength;
+  float normalScale;
+  float alphaCutoff;
+  bool doubleSided; // Doesn't need to go here, but can hide in padding bytes for now
+} MaterialData;
+
+static_assert(offsetof(MaterialData, alphaCutoff) == offsetof(ModelMaterial, alphaCutoff), "MaterialData != ModelMaterial");
 
 struct Material {
   atomic_uint ref;
-  uint32_t next;
-  uint32_t tick;
   uint32_t index;
-  MaterialInfo info;
-  gpu_bundle* bundle;
   MaterialBlock* block;
-  bool hasWritableTexture;
+  uint32_t bufferTick;
+  uint32_t bundleTick;
+  MaterialData data;
+  MaterialData* pointer;
+  gpu_bundle* bundle;
+  gpu_binding bindings[1 + MAX_MATERIAL_TEXTURES];
+  Texture* textures[MAX_MATERIAL_TEXTURES];
 };
 
 typedef struct {
@@ -341,11 +371,6 @@ typedef enum {
   READBACK_TIMESTAMP
 } ReadbackType;
 
-typedef struct {
-  Pass* pass;
-  double cpuTime;
-} TimingInfo;
-
 struct Readback {
   atomic_uint ref;
   uint32_t tick;
@@ -360,7 +385,8 @@ struct Readback {
     };
     Image* image;
     struct {
-      TimingInfo* times;
+      Pass** passes;
+      Timing* timing;
       uint32_t count;
     };
   };
@@ -579,7 +605,6 @@ typedef struct PipelineJob {
   uint64_t hash;
   gpu_pipeline_info* info;
   gpu_pipeline* pipeline;
-  atomic_bool done;
   char* error;
 } PipelineJob;
 
@@ -622,6 +647,7 @@ static struct {
   _Atomic(Shader*) defaultShaders[DEFAULT_SHADER_COUNT];
   gpu_vertex_format vertexFormats[VERTEX_FORMAT_COUNT];
   Readback* readbacks;
+  Readback* timingReadback;
   MaterialBlock* materials;
   BufferAllocator bufferAllocators[4];
   _Atomic(PipelineJob*) newPipelines;
@@ -648,16 +674,16 @@ static BufferView allocateBuffer(BufferAllocator* allocator, gpu_buffer_type typ
 static BufferView getBuffer(gpu_buffer_type type, uint32_t size, size_t align);
 static void recycleBlocks(BufferAllocator* allocator, BufferBlock* blocks);
 static void destroyBuffers(BufferAllocator* allocator);
-static int u64cmp(const void* a, const void* b);
 static void pollReadbacks(void);
 static Layout* getLayout(gpu_slot* slots, uint32_t count);
 static gpu_bundle* getBundle(Layout* layout, gpu_binding* bindings, uint32_t count);
 static bool getBundles(Layout* layout, gpu_bundle** bundles, uint32_t count);
-static gpu_texture* createTemporaryTexture(const TextureInfo* info, TextureFormat format, bool srgb, uint32_t samples);
+static gpu_texture* createTemporaryTexture(const TextureInfo* info, TextureFormat format, bool srgb, bool foveationOffset, uint32_t samples);
 static bool isDepthFormat(TextureFormat format);
 static bool supportsSRGB(TextureFormat format);
+static void getBlockSize(TextureFormat format, uint32_t* w, uint32_t* h, uint32_t* size);
 static uint32_t measureTexture(TextureFormat format, uint32_t w, uint32_t h, uint32_t d);
-static bool checkTextureBounds(const TextureInfo* info, uint32_t offset[4], uint32_t extent[3]);
+static bool checkTextureRegion(const TextureInfo* info, uint32_t offset[4], uint32_t extent[3]);
 static void mipmapTexture(gpu_stream* stream, Texture* texture, uint32_t base, uint32_t count);
 static ShaderResource* findShaderResource(Shader* shader, const char* name, size_t length);
 static Access* getNextAccess(Pass* pass, int type, bool texture, bool raytracer);
@@ -704,6 +730,7 @@ bool lovrGraphicsInit(GraphicsConfig* config) {
 
   gpu_config gpu = {
     .debug = config->debug,
+    .lowPower = config->lowPower,
     .fnLog = onMessage,
     .fnAlloc = lovrMalloc,
     .fnFree = lovrFree,
@@ -753,25 +780,25 @@ bool lovrGraphicsInit(GraphicsConfig* config) {
   map_init(&state.pipelineLookup, 64);
 
   gpu_slot builtinSlots[] = {
-    { 0, 1, GPU_SLOT_UNIFORM_BUFFER, GPU_STAGE_GRAPHICS }, // Globals
-    { 1, 1, GPU_SLOT_UNIFORM_BUFFER_DYNAMIC, GPU_STAGE_GRAPHICS }, // Cameras
-    { 2, 1, GPU_SLOT_UNIFORM_BUFFER_DYNAMIC, GPU_STAGE_GRAPHICS }, // DrawData
-    { 3, 1, GPU_SLOT_SAMPLER, GPU_STAGE_GRAPHICS } // Sampler
+    { .number = 0, .type = GPU_SLOT_UNIFORM_BUFFER, .stages = GPU_STAGE_GRAPHICS }, // Globals
+    { .number = 1, .type = GPU_SLOT_UNIFORM_BUFFER_DYNAMIC, .stages = GPU_STAGE_GRAPHICS }, // Cameras
+    { .number = 2, .type = GPU_SLOT_UNIFORM_BUFFER_DYNAMIC, .stages = GPU_STAGE_GRAPHICS }, // DrawData
+    { .number = 3, .type = GPU_SLOT_SAMPLER, .stages = GPU_STAGE_GRAPHICS } // Sampler
   };
 
   gpu_slot materialSlots[] = {
-    { 0, 1, GPU_SLOT_UNIFORM_BUFFER, GPU_STAGE_GRAPHICS }, // Data
-    { 1, 1, GPU_SLOT_SAMPLED_TEXTURE, GPU_STAGE_GRAPHICS }, // Color
-    { 2, 1, GPU_SLOT_SAMPLED_TEXTURE, GPU_STAGE_GRAPHICS }, // Glow
-    { 3, 1, GPU_SLOT_SAMPLED_TEXTURE, GPU_STAGE_GRAPHICS }, // Occlusion
-    { 4, 1, GPU_SLOT_SAMPLED_TEXTURE, GPU_STAGE_GRAPHICS }, // Metalness
-    { 5, 1, GPU_SLOT_SAMPLED_TEXTURE, GPU_STAGE_GRAPHICS }, // Roughness
-    { 6, 1, GPU_SLOT_SAMPLED_TEXTURE, GPU_STAGE_GRAPHICS }, // Clearcoat
-    { 7, 1, GPU_SLOT_SAMPLED_TEXTURE, GPU_STAGE_GRAPHICS } // Normal
+    { .number = 0, .type = GPU_SLOT_UNIFORM_BUFFER, .stages = GPU_STAGE_GRAPHICS }, // Data
+    { .number = 1, .type = GPU_SLOT_SAMPLED_TEXTURE, .stages = GPU_STAGE_GRAPHICS }, // Color
+    { .number = 2, .type = GPU_SLOT_SAMPLED_TEXTURE, .stages = GPU_STAGE_GRAPHICS }, // Glow
+    { .number = 3, .type = GPU_SLOT_SAMPLED_TEXTURE, .stages = GPU_STAGE_GRAPHICS }, // Occlusion
+    { .number = 4, .type = GPU_SLOT_SAMPLED_TEXTURE, .stages = GPU_STAGE_GRAPHICS }, // Metalness
+    { .number = 5, .type = GPU_SLOT_SAMPLED_TEXTURE, .stages = GPU_STAGE_GRAPHICS }, // Roughness
+    { .number = 6, .type = GPU_SLOT_SAMPLED_TEXTURE, .stages = GPU_STAGE_GRAPHICS }, // Clearcoat
+    { .number = 7, .type = GPU_SLOT_SAMPLED_TEXTURE, .stages = GPU_STAGE_GRAPHICS } // Normal
   };
 
   gpu_slot uniformSlots[] = {
-    { 0, 1, GPU_SLOT_UNIFORM_BUFFER_DYNAMIC, GPU_STAGE_GRAPHICS | GPU_STAGE_COMPUTE }
+    { .number = 0, .type = GPU_SLOT_UNIFORM_BUFFER_DYNAMIC, .stages = GPU_STAGE_GRAPHICS | GPU_STAGE_COMPUTE }
   };
 
   state.builtinLayout = getLayout(builtinSlots, COUNTOF(builtinSlots));
@@ -936,9 +963,10 @@ void lovrGraphicsDestroy(void) {
 #endif
   while (state.readbacks) {
     Readback* next = state.readbacks->next;
-    lovrReadbackDestroy(state.readbacks);
+    lovrRelease(state.readbacks, lovrReadbackDestroy);
     state.readbacks = next;
   }
+  lovrRelease(state.timingReadback, lovrReadbackDestroy);
   if (state.timestamps) gpu_tally_destroy(state.timestamps);
   lovrFree(state.timestamps);
   if (state.window) lovrFree(state.window->sync);
@@ -958,7 +986,6 @@ void lovrGraphicsDestroy(void) {
     MaterialBlock* next = block->next;
     gpu_bundle_pool_destroy(block->bundlePool);
     gpu_buffer_destroy(block->buffer);
-    lovrFree(block->materials);
     lovrFree(block->bundlePool);
     lovrFree(block->bundles);
     lovrFree(block->buffer);
@@ -1033,11 +1060,15 @@ void lovrGraphicsGetFeatures(GraphicsFeatures* features) {
   features->depthClamp = state.features.depthClamp;
   features->depthResolve = state.features.depthResolve;
   features->raytracing = state.features.rayQuery;
+  features->foveation = state.features.foveation;
+  features->shaderDrawParameters = state.features.shaderDrawParameters;
   features->indirectDrawFirstInstance = state.features.indirectDrawFirstInstance;
   features->packedBuffers = state.features.packedBuffers;
   features->float64 = state.features.float64;
+  features->float16 = state.features.float16;
   features->int64 = state.features.int64;
   features->int16 = state.features.int16;
+  features->int8 = state.features.int8;
 }
 
 void lovrGraphicsGetLimits(GraphicsLimits* limits) {
@@ -1133,6 +1164,10 @@ void lovrGraphicsSetTimingEnabled(bool enable) {
   state.timingEnabled = enable;
 }
 
+Readback* lovrGraphicsGetTiming(void) {
+  return state.timingReadback;
+}
+
 static bool recordComputePass(Pass* pass, gpu_stream* stream, gpu_timestamp_writes* timestamps) {
   if (pass->computeCount == 0) {
     return true;
@@ -1208,7 +1243,34 @@ static void compilePipeline(void* arg) {
     const char* error = gpu_get_error();
     job->error = lovrStrdup(error);
   }
-  job->done = true;
+}
+
+static bool waitForPipelines(PipelineJob* jobs, atomic_uint* counter) {
+  while (atomic_load(counter) > 0) {
+    job_spin();
+  }
+
+  bool success = true;
+
+  while (jobs) {
+    PipelineJob* job = jobs;
+    jobs = job->next;
+
+    if (job->error) {
+      if (success) {
+        lovrSetError("Failed to compile GPU pipeline: %s", job->error);
+        success = false;
+      }
+      lovrFree(job->error);
+    }
+
+    job->next = state.newPipelines;
+    while (!atomic_compare_exchange_strong(&state.newPipelines, &job->next, job)) {
+      continue;
+    }
+  }
+
+  return success;
 }
 
 static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_writes* timestamps) {
@@ -1223,8 +1285,9 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
   Draw* draw = pass->draws;
   Draw* previous = NULL;
 
-  // List of pipeline jobs offloaded to worker threads (we must wait for them before doing draws)
+  // List of pipeline jobs offloaded to worker threads (must wait for them before doing draws)
   PipelineJob* pipelineJobs = NULL;
+  atomic_uint pipelineCounter = 0;
 
   for (uint32_t i = 0; i < pass->drawCount; i++, previous = draw, draw++) {
     // If the draw uses the same pipeline as the previous draw, use that
@@ -1262,22 +1325,17 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
 
     // If we couldn't find a pipeline to use, compile a new one
     uint32_t index = atomic_fetch_add(&state.pipelineCount, 1);
-
-    if (index >= MAX_PIPELINES) {
-      lovrSetError("Too many pipelines!");
-      return false;
-    }
+    lovrAssertGoto(fail, index < MAX_PIPELINES, "Too many pipelines!");
 
     PipelineJob* job = allocate(&thread.stack, sizeof(PipelineJob));
     job->next = NULL;
     job->hash = hash;
     job->info = draw->pipelineInfo;
     job->pipeline = getPipeline(index);
-    job->done = false;
     job->error = NULL;
 
     bool slow;
-    lovrAssert(gpu_pipeline_init_graphics(job->pipeline, job->info, &slow), "Failed to create GPU pipeline: %s", gpu_get_error());
+    lovrAssertGoto(fail, gpu_pipeline_init_graphics(job->pipeline, job->info, &slow), "Failed to create GPU pipeline: %s", gpu_get_error());
 
 #ifdef LOVR_DISABLE_THREAD
     if (slow) {
@@ -1288,7 +1346,7 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
 
     if (slow) {
       // The pipeline is going to be slow to compile, try to offload it to a worker thread
-      if (job_start(compilePipeline, job)) {
+      if (job_start(compilePipeline, job, &pipelineCounter)) {
         job->next = pipelineJobs;
         pipelineJobs = job;
       } else {
@@ -1426,8 +1484,8 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
 
   if (activeDrawCount == 0) {
     gpu_render_begin(stream, &pass->target, timestamps);
-    gpu_render_end(stream, &pass->target, timestamps);
-    return true;
+    gpu_render_end(stream, &pass->target, timestamps, NULL, 0);
+    return waitForPipelines(pipelineJobs, &pipelineCounter);
   }
 
   // Builtins
@@ -1444,7 +1502,7 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
 
   // Globals
   view = getBuffer(GPU_BUFFER_STREAM, sizeof(Globals), align);
-  if (!view.buffer) return false;
+  if (!view.buffer) goto fail;
   builtins[0].buffer = (gpu_buffer_binding) { view.buffer, view.offset, view.extent };
   Globals* global = view.pointer;
   global->resolution[0] = pass->width;
@@ -1458,14 +1516,14 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
   // Cameras
   uint32_t padding = (6 - pass->views) * sizeof(Camera); // Ensure shader can always access all 6 cameras
   view = getBuffer(GPU_BUFFER_STREAM, pass->cameraCount * pass->views * sizeof(Camera) + padding, align);
-  if (!view.buffer) return false;
+  if (!view.buffer) goto fail;
   builtins[1].buffer = (gpu_buffer_binding) { view.buffer, view.offset, 6 * sizeof(Camera) };
   memcpy(view.pointer, pass->cameras, pass->cameraCount * pass->views * sizeof(Camera));
 
   // DrawData
   uint32_t alignedDrawCount = ALIGN(activeDrawCount, 256);
   view = getBuffer(GPU_BUFFER_STREAM, alignedDrawCount * sizeof(DrawData), align);
-  if (!view.buffer) return false;
+  if (!view.buffer) goto fail;
   builtins[2].buffer = (gpu_buffer_binding) { view.buffer, view.offset, 256 * sizeof(DrawData) };
   DrawData* data = view.pointer;
 
@@ -1491,7 +1549,7 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
   }
 
   gpu_bundle* builtinBundle = getBundle(state.builtinLayout, builtins, COUNTOF(builtins));
-  if (!builtinBundle) return false;
+  if (!builtinBundle) goto fail;
 
   // Bundles
 
@@ -1507,7 +1565,7 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
     if (draw->bindings) {
       draw->bundle = getBundle(draw->shader->layout, draw->bindings, draw->shader->resourceCount);
       if (!draw->bundle) {
-        return false;
+        goto fail;
       }
     } else {
       draw->bundle = NULL;
@@ -1550,34 +1608,11 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
   gpu_render_begin(stream, &pass->target, timestamps);
   gpu_bind_vertex_buffers(stream, &state.defaultBuffer->gpu, NULL, 1, 1);
 
-  bool hasError = false;
-
-  // Wait for any in-progress pipeline jobs to finish
-  while (pipelineJobs) {
-    PipelineJob* job = pipelineJobs;
-
-    while (!job->done) {
-      job_spin();
-    }
-
-    if (job->error) {
-      if (!hasError) {
-        lovrSetError("Failed to compile GPU pipeline: %s", job->error);
-        hasError = true;
-      }
-      lovrFree(job->error);
-    }
-
-    pipelineJobs = job->next;
-    job->next = state.newPipelines;
-    while (!atomic_compare_exchange_strong(&state.newPipelines, &job->next, job)) {
-      continue;
-    }
-  }
-
-  if (hasError) {
+  if (!waitForPipelines(pipelineJobs, &pipelineCounter)) {
     return false;
   }
+
+  pipelineJobs = NULL;
 
   for (uint32_t i = 0; i < activeDrawCount; i++) {
     Draw* draw = &pass->draws[activeDraws[i]];
@@ -1678,7 +1713,24 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
     gpu_tally_finish(stream, pass->tally.gpu, tally * pass->views);
   }
 
-  gpu_render_end(stream, &pass->target, timestamps);
+  int32_t ioffsets[4];
+  uint32_t offsetCount = 0;
+
+#ifndef LOVR_DISABLE_HEADSET
+  const float* offsets = canvas->foveationOffset ? lovrHeadsetGetFoveationOffsets() : NULL;
+
+  if (offsets) {
+    int32_t ax = (int32_t) state.limits.foveationOffsetAlign[0];
+    int32_t ay = (int32_t) state.limits.foveationOffsetAlign[1];
+    ioffsets[0] = (int32_t) roundf(offsets[0] * pass->width * .5f / ax) * ax;
+    ioffsets[1] = (int32_t) roundf(offsets[1] * pass->height * .5f / ay) * ay;
+    ioffsets[2] = (int32_t) roundf(offsets[2] * pass->width * .5f / ax) * ax;
+    ioffsets[3] = (int32_t) roundf(offsets[3] * pass->height * .5f / ay) * ay;
+    offsetCount = 2;
+  }
+#endif
+
+  gpu_render_end(stream, &pass->target, timestamps, ioffsets, offsetCount);
 
   // Automipmap
 
@@ -1732,7 +1784,7 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
     gpu_sync(stream, &barrier, 1);
 
     gpu_binding bindings[] = {
-      { 0, GPU_SLOT_STORAGE_BUFFER, .buffer = { tempBuffer->gpu, 0, count * pass->views * sizeof(uint32_t) } },
+      { 0, GPU_SLOT_STORAGE_BUFFER, .buffer = { tempBuffer->gpu, 0, count * pass->views * sizeof(uint64_t) } },
       { 1, GPU_SLOT_STORAGE_BUFFER, .buffer = { tally->buffer->gpu, tally->buffer->base + tally->bufferOffset, count * sizeof(uint32_t) } }
     };
 
@@ -1751,11 +1803,14 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
   }
 
   return true;
+fail:
+  waitForPipelines(pipelineJobs, &pipelineCounter);
+  return false;
 }
 
-static Readback* lovrReadbackCreateTimestamp(TimingInfo* passes, uint32_t count, BufferView view);
+static Readback* lovrReadbackCreateTimestamp(Pass** passes, uint32_t count);
 
-static void syncAttachment(Texture* texture, bool depth, bool resolve, bool load, bool temporary) {
+static void syncAttachment(Texture* texture, gpu_barrier* barrier, bool depth, bool resolve, bool load, bool temporary, bool readonly) {
   if (!texture) return;
 
   Access access = {
@@ -1763,18 +1818,20 @@ static void syncAttachment(Texture* texture, bool depth, bool resolve, bool load
     .object = texture
   };
 
-  bool read = !temporary && load;
+  bool read = !temporary && (load || readonly);
+  bool write = !readonly;
 
   // Depth resolve operations act like color resolves w.r.t. sync
   if (!depth || resolve || temporary) {
     access.phase = GPU_PHASE_COLOR;
-    access.cache = GPU_CACHE_COLOR_WRITE | (read ? GPU_CACHE_COLOR_READ : 0);
+    access.cache = (write ? GPU_CACHE_COLOR_WRITE : 0) | (read ? GPU_CACHE_COLOR_READ : 0);
   } else {
     access.phase = read ? GPU_PHASE_DEPTH_EARLY : GPU_PHASE_DEPTH_LATE;
-    access.cache = GPU_CACHE_DEPTH_WRITE | (read ? GPU_CACHE_DEPTH_READ : 0);
+    access.cache = (write ? GPU_CACHE_DEPTH_WRITE : 0) | (read ? GPU_CACHE_DEPTH_READ : 0);
   }
 
   syncResource(&access, access.sync->barrier);
+  access.sync->barrier = barrier;
 
   if (texture->info.mipmaps > 1) {
     access.sync->writePhase = GPU_PHASE_BLIT;
@@ -1839,8 +1896,8 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
       Attachment* attachment = &canvas->color[a];
       bool load = pass->target.color[a].load == GPU_LOAD_OP_KEEP;
       if (attachment->texture == state.window) continue;
-      syncAttachment(attachment->texture, false, false, load, pass->tempColor[a]);
-      syncAttachment(attachment->resolve, false, true, false, false);
+      syncAttachment(attachment->texture, &renderBarriers[i], false, false, load, pass->tempColor[a], false);
+      syncAttachment(attachment->resolve, &renderBarriers[i], false, true, false, false, false);
       xrCanvas |= attachment->texture->info.xr || (attachment->resolve && attachment->resolve->info.xr);
     }
 
@@ -1848,8 +1905,8 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
     if (canvas->depth.texture) {
       Attachment* attachment = &canvas->depth;
       bool load = pass->target.depth.load == GPU_LOAD_OP_KEEP;
-      syncAttachment(attachment->texture, true, false, load, pass->tempDepth);
-      syncAttachment(attachment->resolve, true, true, false, false);
+      syncAttachment(attachment->texture, &renderBarriers[i], true, false, load, pass->tempDepth, pass->canvas.readonlyDepth);
+      syncAttachment(attachment->resolve, &renderBarriers[i], true, true, false, false, false);
       xrCanvas |= attachment->texture->info.xr || (attachment->resolve && attachment->resolve->info.xr);
     }
 
@@ -1874,15 +1931,10 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
     }
   }
 
-  TimingInfo* times = NULL;
-
   if (state.timingEnabled && count > 0) {
-    times = lovrMalloc(count * sizeof(TimingInfo));
-
-    for (uint32_t i = 0; i < count; i++) {
-      times[i].pass = passes[i];
-      lovrRetain(passes[i]);
-    }
+    lovrRelease(state.timingReadback, lovrReadbackDestroy);
+    state.timingReadback = lovrReadbackCreateTimestamp(passes, count);
+    if (!state.timingReadback) goto fail;
 
     uint32_t timestampCount = 2 * count;
 
@@ -1917,7 +1969,7 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
     gpu_timestamp_writes renderTimestamps = { 0 };
 
     if (state.timingEnabled) {
-      times[i].cpuTime = os_get_time();
+      state.timingReadback->timing[i].submit = os_get_time();
 
       bool compute = pass->computeCount > 0;
       bool render = pass->canvas.color->texture || pass->canvas.depth.texture;
@@ -1930,6 +1982,12 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
 
       renderTimestamps.beginIndex = compute ? ~0u : 2 * i + 0;
       renderTimestamps.endIndex = 2 * i + 1;
+
+      // Do an empty compute pass if the pass is completely empty, so timestamps always get written
+      if (!render && !compute) {
+        gpu_compute_begin(stream, &computeTimestamps);
+        gpu_compute_end(stream, &computeTimestamps);
+      }
     }
 
     if (!recordComputePass(pass, stream, &computeTimestamps)) {
@@ -1945,7 +2003,7 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
     gpu_sync(stream, &renderBarriers[i], 1);
 
     if (state.timingEnabled) {
-      times[i].cpuTime = os_get_time() - times[i].cpuTime;
+      state.timingReadback->timing[i].submit = os_get_time() - state.timingReadback->timing[i].submit;
     }
 
     lovrAssertGoto(fail, gpu_stream_end(stream), "Failed to end GPU command buffer: %s", gpu_get_error());
@@ -1957,12 +2015,8 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
 
     // Timestamp Readback
     if (state.timingEnabled) {
-      BufferView view = getBuffer(GPU_BUFFER_DOWNLOAD, 2 * count * sizeof(uint32_t), 4);
-      if (!view.buffer) goto fail;
+      BufferView view = state.timingReadback->view;
       gpu_copy_tally_buffer(stream, state.timestamps, view.buffer, 0, view.offset, 2 * count);
-      Readback* readback = lovrReadbackCreateTimestamp(times, count, view);
-      if (!readback) goto fail;
-      lovrRelease(readback, lovrReadbackDestroy); // It gets freed when it completes
     }
 
     // OpenXR Swapchain Layout Transitions
@@ -2108,7 +2162,9 @@ bool lovrGraphicsPresent(void) {
     bool success = gpu_surface_present();
     mtx_unlock(&state.lock);
     lovrAssert(success, "Failed to present: %s", gpu_get_error());
+#ifndef LOVR_WEBGPU // WebGPU handles presentation externally, doesn't make sense to re-acquire before RAF finishes
     lovrGraphicsGetWindowTexture(NULL); // Takes lock
+#endif
     mtx_lock(&state.lock);
   }
 
@@ -2136,9 +2192,17 @@ bool lovrGraphicsWait(void) {
 
 uint32_t lovrGraphicsAlignFields(DataField* parent, DataLayout layout) {
   static const struct { uint32_t size, scalarAlign, baseAlign; } table[] = {
+    [TYPE_I8] = { 1, 1, 1 },
+    [TYPE_I8x2] = { 2, 1, 2 },
     [TYPE_I8x4] = { 4, 1, 4 },
+    [TYPE_U8] = { 1, 1, 1 },
+    [TYPE_U8x2] = { 2, 1, 2 },
     [TYPE_U8x4] = { 4, 1, 4 },
+    [TYPE_SN8] = { 1, 1, 1 },
+    [TYPE_SN8x2] = { 2, 1, 2 },
     [TYPE_SN8x4] = { 4, 1, 4 },
+    [TYPE_UN8] = { 1, 1, 1 },
+    [TYPE_UN8x2] = { 2, 1, 2 },
     [TYPE_UN8x4] = { 4, 1, 4 },
     [TYPE_SN10x3] = { 4, 4, 4 },
     [TYPE_UN10x3] = { 4, 4, 4 },
@@ -2148,8 +2212,10 @@ uint32_t lovrGraphicsAlignFields(DataField* parent, DataLayout layout) {
     [TYPE_U16] = { 2, 2, 2 },
     [TYPE_U16x2] = { 4, 2, 4 },
     [TYPE_U16x4] = { 8, 2, 8 },
+    [TYPE_SN16] = { 2, 2, 2 },
     [TYPE_SN16x2] = { 4, 2, 4 },
     [TYPE_SN16x4] = { 8, 2, 8 },
+    [TYPE_UN16] = { 2, 2, 2 },
     [TYPE_UN16x2] = { 4, 2, 4 },
     [TYPE_UN16x4] = { 8, 2, 8 },
     [TYPE_I32] = { 4, 4, 4 },
@@ -2160,6 +2226,7 @@ uint32_t lovrGraphicsAlignFields(DataField* parent, DataLayout layout) {
     [TYPE_U32x2] = { 8, 4, 8 },
     [TYPE_U32x3] = { 12, 4, 16 },
     [TYPE_U32x4] = { 16, 4, 16 },
+    [TYPE_F16] = { 2, 2, 2 },
     [TYPE_F16x2] = { 4, 2, 4 },
     [TYPE_F16x4] = { 8, 2, 8 },
     [TYPE_F32] = { 4, 4, 4 },
@@ -2568,8 +2635,6 @@ static void lovrTextureUpload(void* arg) {
     atomic_store(&state.textureUploadError, lovrStrdup(gpu_get_error()));
   }
 
-  atomic_fetch_sub(&state.textureUploads, 1);
-
   for (uint32_t i = 0; i < info->imageCount; i++) {
     lovrRelease(info->images[i], lovrImageDestroy);
   }
@@ -2671,10 +2736,10 @@ Texture* lovrTextureCreate(const TextureInfo* info) {
 
     lovrRetain(texture);
 
-    atomic_fetch_add(&state.textureUploads, 1);
-
-    if (!job_start(lovrTextureUpload, texture)) {
+    if (!job_start(lovrTextureUpload, texture, &state.textureUploads)) {
+      atomic_fetch_add(&state.textureUploads, 1);
       lovrTextureUpload(texture);
+      atomic_fetch_sub(&state.textureUploads, 1);
     }
 
     if (lovrImageGetLevelCount(info->images[0]) < mipmaps) {
@@ -2959,24 +3024,48 @@ const TextureInfo* lovrTextureGetInfo(Texture* texture) {
 
 bool lovrTextureSetPixels(Texture* texture, Image* image, uint32_t dstOffset[4], uint32_t srcOffset[4], uint32_t extent[3]) {
   TextureFormat format = texture->info.format;
-  if (extent[0] == ~0u) extent[0] = MIN(texture->info.width - dstOffset[0], lovrImageGetWidth(image, srcOffset[3]) - srcOffset[0]);
-  if (extent[1] == ~0u) extent[1] = MIN(texture->info.height - dstOffset[1], lovrImageGetHeight(image, srcOffset[3]) - srcOffset[1]);
-  if (extent[2] == ~0u) extent[2] = MIN(texture->info.layers - dstOffset[2], lovrImageGetLayerCount(image) - srcOffset[2]);
+
   lovrCheck(texture->info.usage & TEXTURE_TRANSFER, "Texture must be created with the 'transfer' usage to copy to it");
   lovrCheck(texture->info.samples == 1, "Images can't be copied to multisampled textures");
   lovrCheck(lovrImageGetFormat(image) == format, "Image and Texture formats must match");
-  lovrCheck(srcOffset[0] + extent[0] <= lovrImageGetWidth(image, srcOffset[3]), "Image copy region exceeds its %s", "width");
-  lovrCheck(srcOffset[1] + extent[1] <= lovrImageGetHeight(image, srcOffset[3]), "Image copy region exceeds its %s", "height");
-  lovrCheck(srcOffset[2] + extent[2] <= lovrImageGetLayerCount(image), "Image copy region exceeds its %s", "layer count");
-  lovrCheck(srcOffset[3] < lovrImageGetLevelCount(image), "Image copy region exceeds its %s", "mipmap count");
-  if (!checkTextureBounds(&texture->info, dstOffset, extent)) return false;
+  lovrCheck(srcOffset[3] < lovrImageGetLevelCount(image), "Trying to copy from image mipmap %d, but it only has %d mipmaps", srcOffset[3] + 1, lovrImageGetLevelCount(image));
 
   uint32_t srcWidth = lovrImageGetWidth(image, srcOffset[3]);
-  uint32_t rowSize = measureTexture(format, extent[0], 1, 1);
-  uint32_t totalSize = measureTexture(format, extent[0], extent[1], 1) * extent[2];
-  uint32_t layerOffset = measureTexture(format, srcWidth, srcOffset[1], 1);
-  layerOffset += measureTexture(format, srcOffset[0], 1, 1);
-  uint32_t pitch = measureTexture(format, srcWidth, 1, 1);
+  uint32_t srcHeight = lovrImageGetHeight(image, srcOffset[3]);
+  uint32_t srcLayers = lovrImageGetLayerCount(image);
+
+  uint32_t dstWidth = MAX(texture->info.width >> dstOffset[3], 1);
+  uint32_t dstHeight = MAX(texture->info.height >> dstOffset[3], 1);
+  uint32_t dstLayers = texture->info.type == TEXTURE_3D ? MAX(texture->info.layers >> dstOffset[3], 1) : texture->info.layers;
+
+  uint32_t blockWidth, blockHeight, blockSize;
+  getBlockSize(format, &blockWidth, &blockHeight, &blockSize);
+
+  lovrCheck(srcOffset[0] < srcWidth, "Image x offset exceeds its width");
+  lovrCheck(srcOffset[1] < srcHeight, "Image y offset exceeds its height");
+  lovrCheck(srcOffset[2] < srcLayers, "Image layer offset exceeds its layer count");
+
+  lovrCheck(srcOffset[0] % blockWidth == 0, "Image x offset must be a multiple of its block width (%d)", blockWidth);
+  lovrCheck(srcOffset[1] % blockHeight == 0, "Image y offset must be a multiple of its block height (%d)", blockHeight);
+
+  extent[0] = extent[0] == ~0u ? MIN(srcWidth - srcOffset[0], dstWidth - dstOffset[0]) : extent[0];
+  extent[1] = extent[1] == ~0u ? MIN(srcHeight - srcOffset[1], dstHeight - dstOffset[1]) : extent[1];
+  extent[2] = extent[2] == ~0u ? MIN(srcLayers - srcOffset[2], dstLayers - dstOffset[2]) : extent[2];
+
+  lovrCheck(extent[0] <= srcWidth - srcOffset[0], "Image copy region exceeds its %s", "width");
+  lovrCheck(extent[1] <= srcHeight - srcOffset[1], "Image copy region exceeds its %s", "height");
+  lovrCheck(extent[2] <= srcLayers - srcOffset[2], "Image copy region exceeds its %s", "layer count");
+
+  if (!checkTextureRegion(&texture->info, dstOffset, extent)) return false;
+
+  uint32_t xblocks = (extent[0] + blockWidth - 1) / blockWidth;
+  uint32_t yblocks = (extent[1] + blockHeight - 1) / blockHeight;
+  uint32_t dstPitch = ALIGN(xblocks * blockSize, 256); // WebGPU requires 256-byte row alignment
+  uint32_t totalSize = dstPitch * yblocks * extent[2];
+  uint32_t texelsPerRow = dstPitch / blockSize * blockWidth;
+
+  uint32_t srcPitch = (srcWidth + blockWidth - 1) / blockWidth * blockSize;
+  uint32_t layerOffset = srcOffset[1] / blockHeight * srcPitch + srcOffset[0] / blockWidth * blockSize;
 
   mtx_lock(&state.lock);
 
@@ -2987,19 +3076,22 @@ bool lovrTextureSetPixels(Texture* texture, Image* image, uint32_t dstOffset[4],
   gpu_sync(state.stream, &barrier, 1);
 
   uint32_t rootOffset[4] = { dstOffset[0], dstOffset[1], dstOffset[2] + texture->baseLayer, dstOffset[3] + texture->baseLevel };
-  gpu_copy_buffer_texture(state.stream, view.buffer, texture->root->gpu, view.offset, rootOffset, extent);
+  gpu_copy_buffer_texture(state.stream, view.buffer, texture->root->gpu, view.offset, rootOffset, extent, texelsPerRow);
 
+  atomic_fetch_add(&state.textureUploads, 1);
   mtx_unlock(&state.lock);
 
   char* dst = view.pointer;
   for (uint32_t z = 0; z < extent[2]; z++) {
-    const char* src = (char*) lovrImageGetLayerData(image, srcOffset[3], z) + layerOffset;
-    for (uint32_t y = 0; y < extent[1]; y++) {
-      memcpy(dst, src, rowSize);
-      dst += rowSize;
-      src += pitch;
+    const char* src = (char*) lovrImageGetLayerData(image, srcOffset[3], srcOffset[2] + z) + layerOffset;
+    for (uint32_t y = 0; y < yblocks; y++) {
+      memcpy(dst, src, xblocks * blockSize);
+      src += srcPitch;
+      dst += dstPitch;
     }
   }
+
+  atomic_fetch_sub(&state.textureUploads, 1);
 
   return true;
 }
@@ -3013,8 +3105,8 @@ bool lovrTextureCopy(Texture* src, Texture* dst, uint32_t srcOffset[4], uint32_t
   lovrCheck(src->info.usage & TEXTURE_TRANSFER, "Texture must be created with the 'transfer' usage to copy %s it", "from");
   lovrCheck(dst->info.usage & TEXTURE_TRANSFER, "Texture must be created with the 'transfer' usage to copy %s it", "to");
   lovrCheck(src->info.samples == dst->info.samples, "Texture sample counts must match to copy between them");
-  if (!checkTextureBounds(&src->info, srcOffset, extent)) return false;
-  if (!checkTextureBounds(&dst->info, dstOffset, extent)) return false;
+  if (!checkTextureRegion(&src->info, srcOffset, extent)) return false;
+  if (!checkTextureRegion(&dst->info, dstOffset, extent)) return false;
 
   mtx_lock(&state.lock);
 
@@ -3051,8 +3143,8 @@ bool lovrTextureBlit(Texture* src, Texture* dst, uint32_t srcOffset[4], uint32_t
   lovrCheck(!depth || src->info.format == dst->info.format, "Blitting between depth textures requires them to have the same format");
   lovrCheck(((src->info.type == TEXTURE_3D) ^ (dst->info.type == TEXTURE_3D)) == false, "3D textures can only be blitted with other 3D textures");
   lovrCheck(src->info.type == TEXTURE_3D || srcExtent[2] == dstExtent[2], "When blitting between non-3D textures, blit layer counts must match");
-  if (!checkTextureBounds(&src->info, srcOffset, srcExtent)) return false;
-  if (!checkTextureBounds(&dst->info, dstOffset, dstExtent)) return false;
+  if (!checkTextureRegion(&src->info, srcOffset, srcExtent)) return false;
+  if (!checkTextureRegion(&dst->info, dstOffset, dstExtent)) return false;
 
   mtx_lock(&state.lock);
 
@@ -3112,20 +3204,25 @@ void lovrTextureSetSampler(Texture* texture, Sampler* sampler) {
 
 Material* lovrTextureToMaterial(Texture* texture) {
   if (!texture->material) {
-    texture->material = lovrMaterialCreate(&(MaterialInfo) {
-      .data.color = { 1.f, 1.f, 1.f, 1.f },
-      .data.uvScale = { 1.f, 1.f },
-      .texture = texture
-    });
+    if (texture->info.layers > 1) {
+      Texture* view = lovrTextureCreateView(texture, &(TextureViewInfo) {
+        .type = TEXTURE_2D,
+        .layerCount = 1,
+        .levelCount = ~0u
+      });
+      if (!view) return NULL;
+      texture->material = lovrMaterialCreate(view);
+      lovrRelease(view, lovrTextureDestroy);
+    } else {
+      texture->material = lovrMaterialCreate(texture);
 
-    if (!texture->material) {
-      return NULL;
+      if (texture->material) {
+        // Since the Material refcounts the Texture, this creates a cycle.  Release the texture to make
+        // sure this is a weak relationship (the automaterial does not keep the texture refcounted).
+        lovrRelease(texture, lovrTextureDestroy);
+        texture->material->textures[TEXTURE_COLOR] = NULL;
+      }
     }
-
-    // Since the Material refcounts the Texture, this creates a cycle.  Release the texture to make
-    // sure this is a weak relationship (the automaterial does not keep the texture refcounted).
-    lovrRelease(texture, lovrTextureDestroy);
-    texture->material->info.texture = NULL;
   }
 
   return texture->material;
@@ -3140,6 +3237,9 @@ Sampler* lovrGraphicsGetDefaultSampler(FilterMode mode) {
 Sampler* lovrSamplerCreate(const SamplerInfo* info) {
   lovrCheck(info->range[1] < 0.f || info->range[1] >= info->range[0], "Invalid Sampler mipmap range");
   lovrCheck(info->anisotropy <= state.limits.anisotropy, "Sampler anisotropy (%f) exceeds anisotropy limit (%f)", info->anisotropy, state.limits.anisotropy);
+#ifdef LOVR_WEBGPU
+  lovrCheck(!info->compare, "Shadow samplers are not currently supported on WebGPU");
+#endif
 
   Sampler* sampler = lovrCalloc(sizeof(Sampler) + gpu_sizeof_sampler());
   sampler->ref = 1;
@@ -3651,7 +3751,7 @@ Shader* lovrShaderCreate(const ShaderInfo* info) {
       // glslang outputs gl_DefaultUniformBlock, there's also the Constants macro which defines a DefaultUniformBlock UBO
       if (!strcmp(resource->name, "gl_DefaultUniformBlock") || !strcmp(resource->name, "DefaultUniformBlock")) {
         spv_field* block = resource->bufferFields;
-        shader->uniformSize = block->elementSize;
+        shader->uniformSize = ALIGN(block->elementSize, 16);
         shader->uniformCount = block->fieldCount;
         shader->uniforms = shader->fields + ((s == 1 ? spv[0].fieldCount : 0) + (block->fields - spv[s].fields));
         *set = uniformSet;
@@ -3767,7 +3867,41 @@ Shader* lovrShaderCreate(const ShaderInfo* info) {
       }
 
       if (texture) {
+        if (resource->dimension == SPV_TEXTURE_3D) {
+          shader->resources[index].textureType = TEXTURE_3D;
+        } else if (resource->textureFlags & SPV_TEXTURE_CUBE) {
+          shader->resources[index].textureType = TEXTURE_CUBE;
+        } else if (resource->textureFlags & SPV_TEXTURE_ARRAY) {
+          shader->resources[index].textureType = TEXTURE_ARRAY;
+        } else {
+          shader->resources[index].textureType = TEXTURE_2D;
+        }
+
         shader->resources[index].textureFlags = resource->textureFlags;
+        shader->resources[index].sampleType = resource->sampleType;
+
+        if (storage) {
+          switch (resource->storageFormat) {
+            case SPV_FORMAT_R8: shader->resources[index].storageFormat = FORMAT_R8; break;
+            case SPV_FORMAT_RG8: shader->resources[index].storageFormat = FORMAT_RG8; break;
+            case SPV_FORMAT_RGBA8: shader->resources[index].storageFormat = FORMAT_RGBA8; break;
+            case SPV_FORMAT_R16: shader->resources[index].storageFormat = FORMAT_R16; break;
+            case SPV_FORMAT_RG16: shader->resources[index].storageFormat = FORMAT_RG16; break;
+            case SPV_FORMAT_RGBA16: shader->resources[index].storageFormat = FORMAT_RGBA16; break;
+            case SPV_FORMAT_R16F: shader->resources[index].storageFormat = FORMAT_R16F; break;
+            case SPV_FORMAT_RG16F: shader->resources[index].storageFormat = FORMAT_RG16F; break;
+            case SPV_FORMAT_RGBA16F: shader->resources[index].storageFormat = FORMAT_RGBA16F; break;
+            case SPV_FORMAT_R32F: shader->resources[index].storageFormat = FORMAT_R32F; break;
+            case SPV_FORMAT_RG32F: shader->resources[index].storageFormat = FORMAT_RG32F; break;
+            case SPV_FORMAT_RGBA32F: shader->resources[index].storageFormat = FORMAT_RGBA32F; break;
+            case SPV_FORMAT_RGB10A2: shader->resources[index].storageFormat = FORMAT_RGB10A2; break;
+            case SPV_FORMAT_RG11B10F: shader->resources[index].storageFormat = FORMAT_RG11B10F; break;
+            case SPV_FORMAT_NONE:
+            default:
+              lovrSetError("Storage texture '%s' uses unsupported texture format (or is missing a format)", resource->name);
+              goto fail;
+          }
+        }
       }
 
       if (buffer && resource->bufferFields) {
@@ -3783,6 +3917,21 @@ Shader* lovrShaderCreate(const ShaderInfo* info) {
   for (uint32_t s = 0; s < info->stageCount; s++) {
     for (uint32_t i = 0; i < spv[s].fieldCount; i++) {
       static const DataType dataTypes[] = {
+        [SPV_I8] = TYPE_I8,
+        [SPV_I8x2] = TYPE_I8x2,
+        [SPV_I8x4] = TYPE_I8x4,
+        [SPV_U8] = TYPE_U8,
+        [SPV_U8x2] = TYPE_U8x2,
+        [SPV_U8x4] = TYPE_U8x4,
+        [SPV_I16] = TYPE_I16,
+        [SPV_I16x2] = TYPE_I16x2,
+        [SPV_I16x4] = TYPE_I16x4,
+        [SPV_U16] = TYPE_U16,
+        [SPV_U16x2] = TYPE_U16x2,
+        [SPV_U16x4] = TYPE_U16x4,
+        [SPV_F16] = TYPE_F16,
+        [SPV_F16x2] = TYPE_F16x2,
+        [SPV_F16x4] = TYPE_F16x4,
         [SPV_B32] = TYPE_U32,
         [SPV_I32] = TYPE_I32,
         [SPV_I32x2] = TYPE_I32x2,
@@ -3892,7 +4041,11 @@ Shader* lovrShaderCreate(const ShaderInfo* info) {
         ((resource->phase & GPU_PHASE_SHADER_VERTEX) ? GPU_STAGE_VERTEX : 0) |
         ((resource->phase & GPU_PHASE_SHADER_FRAGMENT) ? GPU_STAGE_FRAGMENT : 0) |
         ((resource->phase & GPU_PHASE_SHADER_COMPUTE) ? GPU_STAGE_COMPUTE : 0),
-      .access = (gpu_storage_access) resource->storageAccess
+      .storageAccess = (gpu_storage_access) resource->storageAccess,
+      .storageFormat = (gpu_texture_format) resource->storageFormat,
+      .textureType = (gpu_texture_type) resource->textureType,
+      .sampleType = resource->sampleType == SPV_F32 ? GPU_SAMPLE_FLOAT : resource->sampleType == SPV_I32 ? GPU_SAMPLE_INT : GPU_SAMPLE_UINT,
+      .multisampled = resource->textureFlags & SPV_TEXTURE_MULTISAMPLE
     };
   }
 
@@ -4144,145 +4297,355 @@ Material* lovrMaterialCreate(const MaterialInfo* info) {
   }
 
   // TODO this should be more fine-grained
+static bool lovrMaterialAllocate(Material* material) {
   mtx_lock(&state.lock);
 
   MaterialBlock* block = NULL;
-
-  for (MaterialBlock* node = state.materials; node != NULL; node = node->next) {
-    if (node->head != ~0u && gpu_is_complete(node->materials[node->head].tick)) {
-      block = node;
+  for (MaterialBlock* b = state.materials; b != NULL; b = b->next) {
+    if (b->head != ~0u && gpu_is_complete(b->nodes[b->head].tick)) {
+      block = b;
       break;
     }
   }
 
   if (!block) {
-    const uint32_t count = 256;
-    block = lovrMalloc(sizeof(*block));
-    block->materials = lovrMalloc(count * sizeof(Material));
+    block = lovrMalloc(sizeof(MaterialBlock));
     block->buffer = lovrMalloc(gpu_sizeof_buffer());
     block->bundlePool = lovrMalloc(gpu_sizeof_bundle_pool());
-    block->bundles = lovrMalloc(count * gpu_sizeof_bundle());
+    block->bundles = lovrMalloc(MATERIAL_BLOCK_SIZE * gpu_sizeof_bundle());
 
-    for (uint32_t i = 0; i < count; i++) {
-      block->materials[i] = (Material) {
-        .index = i,
-        .next = i + 1,
-        .block = block,
-        .bundle = (gpu_bundle*) ((char*) block->bundles + i * gpu_sizeof_bundle())
-      };
+    for (uint32_t i = 0; i < MATERIAL_BLOCK_SIZE; i++) {
+      block->nodes[i].next = i + 1;
+      block->nodes[i].tick = 0;
     }
 
-    block->materials[count - 1].next = ~0u;
-    block->tail = count - 1;
     block->head = 0;
+    block->tail = MATERIAL_BLOCK_SIZE - 1;
+    block->nodes[block->tail].next = ~0u;
 
     gpu_bundle_pool_info poolInfo = {
       .bundles = block->bundles,
       .layout = state.materialLayout->gpu,
-      .count = count
+      .count = MATERIAL_BLOCK_SIZE
     };
 
     if (!gpu_bundle_pool_init(block->bundlePool, &poolInfo)) {
-      lovrFree(block->materials);
       lovrFree(block->buffer);
       lovrFree(block->bundlePool);
       lovrFree(block->bundles);
+      lovrFree(block);
       mtx_unlock(&state.lock);
-      return NULL;
+      return false;
     }
 
     gpu_buffer_info bufferInfo = {
       .type = GPU_BUFFER_STATIC,
-      .size = count * (uint32_t) ALIGN(sizeof(MaterialData), state.limits.uniformBufferAlign),
-      .pointer = &block->pointer
+      .size = MATERIAL_BLOCK_SIZE * MATERIAL_STRIDE,
+      .pointer = &block->bufferPointer
     };
 
     if (!gpu_buffer_init(block->buffer, &bufferInfo)) {
-      lovrFree(block->materials);
+      gpu_bundle_pool_destroy(block->bundlePool);
       lovrFree(block->buffer);
       lovrFree(block->bundlePool);
       lovrFree(block->bundles);
-      gpu_bundle_pool_destroy(block->bundlePool);
+      lovrFree(block);
       mtx_unlock(&state.lock);
-      return NULL;
+      return false;
     }
 
     block->next = state.materials;
     state.materials = block;
   }
 
-  Material* material = &block->materials[block->head];
-  material->ref = 1;
-  material->info = *info;
+  material->block = block;
+  material->index = block->head;
+  material->bundle = (gpu_bundle*) ((char*) block->bundles + block->head * gpu_sizeof_bundle());
+  material->bundleTick = state.tick;
 
-  MaterialData* data;
-  uint32_t stride = ALIGN(sizeof(MaterialData), state.limits.uniformBufferAlign);
+  material->bindings[0] = (gpu_binding) {
+    .number = 0,
+    .type = GPU_SLOT_UNIFORM_BUFFER,
+    .buffer.object = block->buffer,
+    .buffer.offset = material->index * MATERIAL_STRIDE,
+    .buffer.extent = MATERIAL_STRIDE
+  };
 
-  if (block->pointer) {
-    data = (MaterialData*) ((char*) block->pointer + material->index * stride);
+  if (block->bufferPointer) {
+    material->pointer = (MaterialData*) ((char*) block->bufferPointer + material->index * MATERIAL_STRIDE);
+    material->bufferTick = state.tick;
   } else {
-    BufferView staging = getBuffer(GPU_BUFFER_UPLOAD, sizeof(MaterialData), 4);
-    if (!staging.buffer) return mtx_unlock(&state.lock), NULL;
+    material->pointer = NULL;
+    material->bufferTick = 0;
+  }
 
-    gpu_copy_buffers(state.stream, staging.buffer, block->buffer, staging.offset, stride * material->index, sizeof(MaterialData));
+  block->head = block->nodes[block->head].next;
+  block->nodes[material->index].next = ~0u;
+
+  mtx_unlock(&state.lock);
+
+  return true;
+}
+
+static void lovrMaterialRecycle(Material* material) {
+  if (!material->block) return;
+  mtx_lock(&state.lock);
+  MaterialBlock* block = material->block;
+  block->nodes[material->index].tick = state.tick;
+  if (block->head == ~0u) block->head = material->index;
+  else block->nodes[block->tail].next = material->index;
+  block->tail = material->index;
+  material->block = NULL;
+  material->index = ~0u;
+  material->bundle = NULL;
+  mtx_unlock(&state.lock);
+}
+
+static bool lovrMaterialUpload(Material* material, size_t offset, size_t size) {
+  if (material->bufferTick != state.tick) {
+    mtx_lock(&state.lock);
+    BufferView staging = getBuffer(GPU_BUFFER_STREAM, sizeof(MaterialData), 4);
+    if (!staging.buffer) return mtx_unlock(&state.lock), false;
+    gpu_copy_buffers(state.stream, staging.buffer, material->block->buffer, staging.offset, MATERIAL_STRIDE * material->index, sizeof(MaterialData));
     state.barrier.prev |= GPU_PHASE_COPY;
     state.barrier.next |= GPU_PHASE_SHADER_VERTEX | GPU_PHASE_SHADER_FRAGMENT;
     state.barrier.flush |= GPU_CACHE_TRANSFER_WRITE;
     state.barrier.clear |= GPU_CACHE_UNIFORM;
-    data = staging.pointer;
+    material->bufferTick = state.tick;
+    material->pointer = staging.pointer;
+    memcpy(material->pointer, &material->data, sizeof(MaterialData));
+    mtx_unlock(&state.lock);
+    return true;
+  } else {
+    memcpy((char*) material->pointer + offset, (char*) &material->data + offset, size);
+    return true;
+  }
+}
+
+Material* lovrMaterialCreate(Texture* texture) {
+  Material* material = lovrCalloc(sizeof(Material));
+  material->ref = 1;
+
+  material->data = (MaterialData) {
+    .color = { 1.f, 1.f, 1.f, 1.f },
+    .quad = { 0.f, 0.f, 1.f, 1.f },
+    .metalness = 1.f,
+    .roughness = 1.f,
+    .occlusionStrength = 1.f,
+    .normalScale = 1.f
+  };
+
+  for (uint32_t i = 0; i < MAX_MATERIAL_TEXTURES; i++) {
+    material->bindings[i + 1] = (gpu_binding) {
+      .number = i + 1,
+      .type = GPU_SLOT_SAMPLED_TEXTURE,
+      .texture.object = state.defaultTexture->sampleViewFloat
+    };
   }
 
-  memcpy(data, info, sizeof(MaterialData));
+  // Setting the texture takes care of allocating the material and writing the bindings, and avoids
+  // writing bindings twice.  But it only works if the texture is non-NULL
+  if (texture) {
+    if (!lovrMaterialSetTexture(material, TEXTURE_COLOR, texture)) {
+      lovrMaterialDestroy(material);
+      return NULL;
+    }
+  } else {
+    if (!lovrMaterialAllocate(material)) {
+      lovrMaterialDestroy(material);
+      return NULL;
+    }
 
-  gpu_buffer_binding buffer = {
-    .object = block->buffer,
-    .offset = material->index * stride,
-    .extent = stride
-  };
-
-  gpu_binding bindings[8] = {
-    { 0, GPU_SLOT_UNIFORM_BUFFER, .buffer = buffer }
-  };
-
-  for (uint32_t i = 0; i < COUNTOF(textures); i++) {
-    Texture* texture = textures[i] ? textures[i] : state.defaultTexture;
-    bindings[i + 1] = (gpu_binding) { i + 1, GPU_SLOT_SAMPLED_TEXTURE, .texture.object = texture->sampleViewFloat };
-    material->hasWritableTexture |= texture->info.usage != TEXTURE_SAMPLE;
-    lovrRetain(textures[i]);
+    gpu_bundle_write(&material->bundle, &(gpu_bundle_info) {
+      .layout = state.materialLayout->gpu,
+      .bindings = material->bindings,
+      .count = COUNTOF(material->bindings)
+    }, 1);
   }
 
-  gpu_bundle_info bundleInfo = {
-    .layout = state.materialLayout->gpu,
-    .bindings = bindings,
-    .count = COUNTOF(bindings)
-  };
+  if (material->pointer) {
+    memcpy(material->pointer, &material->data, sizeof(MaterialData));
+  } else if (!lovrMaterialUpload(material, 0, sizeof(MaterialData))) {
+    lovrMaterialDestroy(material);
+    return NULL;
+  }
 
-  gpu_bundle_write(&material->bundle, &bundleInfo, 1);
-
-  block->head = material->next;
-  material->next = ~0u;
-  mtx_unlock(&state.lock);
   return material;
 }
 
 void lovrMaterialDestroy(void* ref) {
   Material* material = ref;
-  mtx_lock(&state.lock);
-  material->tick = state.tick;
-  material->block->tail = material->index;
-  if (material->block->head == ~0u) material->block->head = material->block->tail;
-  mtx_unlock(&state.lock);
-  lovrRelease(material->info.texture, lovrTextureDestroy);
-  lovrRelease(material->info.glowTexture, lovrTextureDestroy);
-  lovrRelease(material->info.metalnessTexture, lovrTextureDestroy);
-  lovrRelease(material->info.roughnessTexture, lovrTextureDestroy);
-  lovrRelease(material->info.clearcoatTexture, lovrTextureDestroy);
-  lovrRelease(material->info.occlusionTexture, lovrTextureDestroy);
-  lovrRelease(material->info.normalTexture, lovrTextureDestroy);
+  lovrMaterialRecycle(material);
+  for (uint32_t i = 0; i < MAX_MATERIAL_TEXTURES; i++) {
+    lovrRelease(material->textures[i], lovrTextureDestroy);
+  }
+  lovrFree(material);
 }
 
-const MaterialInfo* lovrMaterialGetInfo(Material* material) {
-  return &material->info;
+void lovrMaterialGetColor(Material* material, float color[4]) {
+  color[0] = lovrMathLinearToGamma(material->data.color[0]);
+  color[1] = lovrMathLinearToGamma(material->data.color[1]);
+  color[2] = lovrMathLinearToGamma(material->data.color[2]);
+  color[3] = material->data.color[3];
+}
+
+bool lovrMaterialSetColor(Material* material, float color[4]) {
+  material->data.color[0] = lovrMathGammaToLinear(color[0]);
+  material->data.color[1] = lovrMathGammaToLinear(color[1]);
+  material->data.color[2] = lovrMathGammaToLinear(color[2]);
+  material->data.color[3] = color[3];
+  return lovrMaterialUpload(material, offsetof(MaterialData, color), sizeof(material->data.color));
+}
+
+void lovrMaterialGetGlow(Material* material, float glow[4]) {
+  glow[0] = lovrMathLinearToGamma(material->data.glow[0]);
+  glow[1] = lovrMathLinearToGamma(material->data.glow[1]);
+  glow[2] = lovrMathLinearToGamma(material->data.glow[2]);
+  glow[3] = material->data.glow[3];
+}
+
+bool lovrMaterialSetGlow(Material* material, float glow[4]) {
+  material->data.glow[0] = lovrMathGammaToLinear(glow[0]);
+  material->data.glow[1] = lovrMathGammaToLinear(glow[1]);
+  material->data.glow[2] = lovrMathGammaToLinear(glow[2]);
+  material->data.glow[3] = glow[3];
+  return lovrMaterialUpload(material, offsetof(MaterialData, glow), sizeof(material->data.glow));
+}
+
+void lovrMaterialGetQuad(Material* material, float quad[4]) {
+  memcpy(quad, material->data.quad, 4 * sizeof(float));
+}
+
+bool lovrMaterialSetQuad(Material* material, float quad[4]) {
+  memcpy(material->data.quad, quad, 4 * sizeof(float));
+  return lovrMaterialUpload(material, offsetof(MaterialData, quad), sizeof(material->data.quad));
+}
+
+void lovrMaterialGetSdfRange(Material* material, float* x, float* y) {
+  *x = material->data.sdfRange[0];
+  *y = material->data.sdfRange[1];
+}
+
+bool lovrMaterialSetSdfRange(Material* material, float x, float y) {
+  material->data.sdfRange[0] = x;
+  material->data.sdfRange[1] = y;
+  return lovrMaterialUpload(material, offsetof(MaterialData, sdfRange), sizeof(material->data.sdfRange));
+}
+
+float lovrMaterialGetMetalness(Material* material) {
+  return material->data.metalness;
+}
+
+bool lovrMaterialSetMetalness(Material* material, float metalness) {
+  material->data.metalness = metalness;
+  return lovrMaterialUpload(material, offsetof(MaterialData, metalness), sizeof(material->data.metalness));
+}
+
+float lovrMaterialGetRoughness(Material* material) {
+  return material->data.roughness;
+}
+
+bool lovrMaterialSetRoughness(Material* material, float roughness) {
+  material->data.roughness = roughness;
+  return lovrMaterialUpload(material, offsetof(MaterialData, roughness), sizeof(material->data.roughness));
+}
+
+float lovrMaterialGetClearcoat(Material* material) {
+  return material->data.clearcoat;
+}
+
+bool lovrMaterialSetClearcoat(Material* material, float clearcoat) {
+  material->data.clearcoat = clearcoat;
+  return lovrMaterialUpload(material, offsetof(MaterialData, clearcoat), sizeof(material->data.clearcoat));
+}
+
+float lovrMaterialGetClearcoatRoughness(Material* material) {
+  return material->data.clearcoatRoughness;
+}
+
+bool lovrMaterialSetClearcoatRoughness(Material* material, float clearcoatRoughness) {
+  material->data.clearcoatRoughness = clearcoatRoughness;
+  return lovrMaterialUpload(material, offsetof(MaterialData, clearcoatRoughness), sizeof(material->data.clearcoatRoughness));
+}
+
+float lovrMaterialGetOcclusionStrength(Material* material) {
+  return material->data.occlusionStrength;
+}
+
+bool lovrMaterialSetOcclusionStrength(Material* material, float occlusionStrength) {
+  material->data.occlusionStrength = occlusionStrength;
+  return lovrMaterialUpload(material, offsetof(MaterialData, occlusionStrength), sizeof(material->data.occlusionStrength));
+}
+
+float lovrMaterialGetNormalScale(Material* material) {
+  return material->data.normalScale;
+}
+
+bool lovrMaterialSetNormalScale(Material* material, float normalScale) {
+  material->data.normalScale = normalScale;
+  return lovrMaterialUpload(material, offsetof(MaterialData, normalScale), sizeof(material->data.normalScale));
+}
+
+float lovrMaterialGetAlphaCutoff(Material* material) {
+  return material->data.alphaCutoff;
+}
+
+bool lovrMaterialSetAlphaCutoff(Material* material, float alphaCutoff) {
+  material->data.alphaCutoff = alphaCutoff;
+  return lovrMaterialUpload(material, offsetof(MaterialData, alphaCutoff), sizeof(material->data.alphaCutoff));
+}
+
+bool lovrMaterialIsDoubleSided(Material* material) {
+  return material->data.doubleSided;
+}
+
+void lovrMaterialSetDoubleSided(Material* material, bool doubleSided) {
+  material->data.doubleSided = doubleSided;
+}
+
+Texture* lovrMaterialGetTexture(Material* material, MaterialTexture type) {
+  return material->textures[type];
+}
+
+bool lovrMaterialSetTexture(Material* material, MaterialTexture type, Texture* texture) {
+  if (texture == material->textures[type]) return true;
+
+  if (texture) {
+    lovrCheck(texture->info.type == TEXTURE_2D, "Material textures must be 2D");
+    lovrCheck(texture->info.samples == 1, "Material textures can not be multisampled");
+    lovrCheck(texture->info.usage & TEXTURE_SAMPLE, "Textures must be created with the 'sample' usage to use them in Materials");
+  }
+
+  lovrRelease(material->textures[type], lovrTextureDestroy);
+  material->textures[type] = texture;
+  material->bindings[type + 1].texture.object = (texture ? texture : state.defaultTexture)->sampleViewFloat;
+  lovrRetain(texture);
+
+  gpu_bundle_info bundleInfo = { .layout = state.materialLayout->gpu };
+
+  if (material->bundleTick == state.tick) {
+#ifdef LOVR_WEBGPU
+    // WebGPU can only write whole bindgroups
+    bundleInfo.bindings = material->bindings;
+    bundleInfo.count = COUNTOF(material->bindings);
+#else
+    bundleInfo.bindings = &material->bindings[type + 1];
+    bundleInfo.count = 1;
+#endif
+  } else {
+    lovrMaterialRecycle(material);
+
+    if (!lovrMaterialAllocate(material)) {
+      return false;
+    }
+
+    bundleInfo.bindings = material->bindings;
+    bundleInfo.count = COUNTOF(material->bindings);
+  }
+
+  gpu_bundle_write(&material->bundle, &bundleInfo, 1);
+
+  return true;
 }
 
 // Font
@@ -4353,11 +4716,7 @@ Font* lovrFontCreate(const FontInfo* info) {
       return NULL;
     }
 
-    font->material = lovrMaterialCreate(&(MaterialInfo) {
-      .data.color = { 1.f, 1.f, 1.f, 1.f },
-      .data.uvScale = { 1.f, 1.f },
-      .texture = font->atlas
-    });
+    font->material = lovrMaterialCreate(font->atlas);
 
     if (!font->material) {
       lovrFontDestroy(font);
@@ -4435,6 +4794,7 @@ typedef struct {
   uint32_t codepoint;
   uint32_t width;
   uint32_t height;
+  uint32_t stride;
   uint8_t* dst;
   float* src;
 } GlyphContext;
@@ -4450,12 +4810,12 @@ static void rasterizeGlyph(void* arg) {
     for (uint32_t x = 0; x < ctx->width; x++) {
       for (uint32_t c = 0; c < 4; c++) {
         float f = *src++; // CLAMP would evaluate this multiple times
-        *dst++ = (uint8_t) (CLAMP(f, 0.f, 1.f) * 255.f + .5f);
+        dst[4 * x + c] = (uint8_t) (CLAMP(f, 0.f, 1.f) * 255.f + .5f);
       }
     }
+    dst += ctx->stride;
   }
 
-  atomic_fetch_sub(&state.glyphJobs, 1);
   lovrFree(ctx->src);
   lovrFree(ctx);
 }
@@ -4521,14 +4881,11 @@ static Glyph* lovrFontGetGlyph(Font* font, uint32_t codepoint, bool* resized) {
       return NULL;
     }
 
-    Material* material = lovrMaterialCreate(&(MaterialInfo) {
-      .data.color = { 1.f, 1.f, 1.f, 1.f },
-      .data.uvScale = { 1.f, 1.f },
-      .data.sdfRange = { font->info.spread / newWidth, font->info.spread / newHeight },
-      .texture = atlas
-    });
+    float range[2] = { font->info.spread / newWidth, font->info.spread / newHeight };
 
-    if (!material) {
+    Material* material = lovrMaterialCreate(atlas);
+    if (!material || !lovrMaterialSetSdfRange(material, range[0], range[1])) {
+      if (material) lovrMaterialDestroy(material);
       lovrTextureDestroy(atlas);
       mtx_unlock(&font->lock);
       return NULL;
@@ -4593,7 +4950,8 @@ static Glyph* lovrFontGetGlyph(Font* font, uint32_t codepoint, bool* resized) {
   }
 
   mtx_lock(&state.lock);
-  BufferView bufferView = getBuffer(GPU_BUFFER_UPLOAD, pixelWidth * pixelHeight * 4 * sizeof(uint8_t), 64);
+  uint32_t rowStride = ALIGN(pixelWidth * 4, 256);
+  BufferView bufferView = getBuffer(GPU_BUFFER_UPLOAD, rowStride * pixelHeight, 64);
 
   if (!bufferView.buffer) {
     mtx_unlock(&state.lock);
@@ -4618,7 +4976,7 @@ static Glyph* lovrFontGetGlyph(Font* font, uint32_t codepoint, bool* resized) {
 
   uint32_t dstOffset[4] = { glyph->x - font->padding, glyph->y - font->padding, 0, 0 };
   uint32_t extent[3] = { pixelWidth, pixelHeight, 1 };
-  gpu_copy_buffer_texture(state.stream, bufferView.buffer, font->atlas->gpu, bufferView.offset, dstOffset, extent);
+  gpu_copy_buffer_texture(state.stream, bufferView.buffer, font->atlas->gpu, bufferView.offset, dstOffset, extent, rowStride / 4);
 
   state.barrier.prev |= GPU_PHASE_COPY;
   state.barrier.next |= GPU_PHASE_SHADER_FRAGMENT;
@@ -4635,11 +4993,13 @@ static Glyph* lovrFontGetGlyph(Font* font, uint32_t codepoint, bool* resized) {
   context->codepoint = codepoint;
   context->width = pixelWidth;
   context->height = pixelHeight;
+  context->stride = rowStride;
   context->src = lovrMalloc(pixelWidth * pixelHeight * 4 * sizeof(float));
   context->dst = bufferView.pointer;
-  atomic_fetch_add(&state.glyphJobs, 1);
-  if (!job_start(rasterizeGlyph, context)) {
+  if (!job_start(rasterizeGlyph, context, &state.glyphJobs)) {
+    atomic_fetch_add(&state.glyphJobs, 1);
     rasterizeGlyph(context);
+    atomic_fetch_sub(&state.glyphJobs, 1);
   }
 
   return glyph;
@@ -4722,7 +5082,7 @@ void lovrFontGetLines(Font* font, ColoredString* strings, uint32_t count, float 
       continue;
     } else if (codepoint == '\n') {
       size_t length = string - lineStart;
-      while (string[length] == ' ' || string[length] == '\t') length--;
+      while (length > 0 && (lineStart[length - 1] == ' ' || lineStart[length - 1] == '\t')) length--;
       callback(context, lineStart, length);
       nextWordStartX = 0.f;
       x = 0.f;
@@ -4743,9 +5103,9 @@ void lovrFontGetLines(Font* font, ColoredString* strings, uint32_t count, float 
     previous = codepoint;
 
     // Wrap
-    if (wordStart != lineStart && x + advance > wrap) {
+    if (wrap >= 0.f && wordStart != lineStart && x + advance > wrap) {
       size_t length = wordStart - lineStart;
-      while (string[length] == ' ' || string[length] == '\t') length--;
+      while (length > 0 && (lineStart[length - 1] == ' ' || lineStart[length - 1] == '\t')) length--;
       callback(context, lineStart, length);
       lineStart = wordStart;
       x -= nextWordStartX;
@@ -4759,7 +5119,9 @@ void lovrFontGetLines(Font* font, ColoredString* strings, uint32_t count, float 
   }
 
   if (end - lineStart > 0) {
-    callback(context, lineStart, end - lineStart);
+    size_t length = end - lineStart;
+    while (length > 0 && (lineStart[length - 1] == ' ' || lineStart[length - 1] == '\t')) length--;
+    callback(context, lineStart, length);
   }
 
   stackPop(&thread.stack, stack);
@@ -5261,7 +5623,7 @@ bool lovrMeshBuildRaytracer(Mesh* mesh) {
       .prev = GPU_PHASE_TREE_BUILD,
       .next = GPU_PHASE_TREE_BUILD,
       .flush = GPU_CACHE_TREE_WRITE,
-      .clear = GPU_CACHE_TREE_WRITE
+      .clear = GPU_CACHE_TREE_READ | GPU_CACHE_TREE_WRITE
     };
   }
 
@@ -5333,58 +5695,60 @@ Model* lovrModelCreate(const ModelInfo* info) {
   ModelData* data = info->data;
   ModelMetadata* meta = &model->meta;
 
-  // Materials and Textures
-  if (info->materials) {
-    model->textures = lovrCalloc(meta->imageCount * sizeof(Texture*));
-    model->materials = lovrMalloc(meta->materialCount * sizeof(Material*));
-    for (uint32_t i = 0; i < meta->materialCount; i++) {
-      MaterialInfo material;
-      ModelMaterial* properties = &meta->materials[i];
-      memcpy(&material.data, properties, sizeof(MaterialData));
+  // Materials
 
-      struct { uint32_t index; Texture** texture; } textures[] = {
-        { properties->texture, &material.texture },
-        { properties->glowTexture, &material.glowTexture },
-        { properties->metalnessTexture, &material.metalnessTexture },
-        { properties->roughnessTexture, &material.roughnessTexture },
-        { properties->clearcoatTexture, &material.clearcoatTexture },
-        { properties->occlusionTexture, &material.occlusionTexture },
-        { properties->normalTexture, &material.normalTexture }
+  model->textures = lovrCalloc(meta->imageCount * sizeof(Texture*));
+  model->materials = lovrCalloc(meta->materialCount * sizeof(Material*));
+
+  if (info->materials) {
+    for (uint32_t i = 0; i < meta->materialCount; i++) {
+      Material* material = lovrMaterialCreate(NULL);
+      lovrAssertGoto(fail, material, "Failed to create model material: %s", lovrGetError());
+      model->materials[i] = material;
+
+      ModelMaterial* properties = &meta->materials[i];
+      memcpy(&material->data, properties, sizeof(MaterialData));
+      material->data.doubleSided = properties->doubleSided;
+      lovrMaterialUpload(material, 0, sizeof(MaterialData));
+
+      uint32_t textures[] = {
+        [TEXTURE_COLOR] = properties->texture,
+        [TEXTURE_GLOW] = properties->glowTexture,
+        [TEXTURE_METALNESS] = properties->metalnessTexture,
+        [TEXTURE_ROUGHNESS] = properties->roughnessTexture,
+        [TEXTURE_CLEARCOAT] = properties->clearcoatTexture,
+        [TEXTURE_OCCLUSION] = properties->occlusionTexture,
+        [TEXTURE_NORMAL] = properties->normalTexture
       };
 
       for (uint32_t t = 0; t < COUNTOF(textures); t++) {
-        uint32_t index = textures[t].index;
-        Texture** texture = textures[t].texture;
+        uint32_t index = textures[t];
+        if (index == ~0u) continue;
 
-        if (index == ~0u) {
-          *texture = NULL;
-        } else {
-          if (!model->textures[index]) {
-            Image* image = data->images[index];
+        if (!model->textures[index]) {
+          Image* image = data->images[index];
 
-            model->textures[index] = lovrTextureCreate(&(TextureInfo) {
-              .type = TEXTURE_2D,
-              .usage = TEXTURE_SAMPLE,
-              .format = lovrImageGetFormat(image),
-              .width = lovrImageGetWidth(image, 0),
-              .height = lovrImageGetHeight(image, 0),
-              .layers = 1,
-              .mipmaps = info->mipmaps || lovrImageGetLevelCount(image) > 1 ? ~0u : 1,
-              .samples = 1,
-              .srgb = texture == &material.texture || texture == &material.glowTexture,
-              .images = &image,
-              .imageCount = 1
-            });
+          model->textures[index] = lovrTextureCreate(&(TextureInfo) {
+            .type = TEXTURE_2D,
+            .usage = TEXTURE_SAMPLE,
+            .format = lovrImageGetFormat(image),
+            .width = lovrImageGetWidth(image, 0),
+            .height = lovrImageGetHeight(image, 0),
+            .layers = 1,
+            .mipmaps = info->mipmaps || lovrImageGetLevelCount(image) > 1 ? ~0u : 1,
+            .samples = 1,
+            .srgb = t == TEXTURE_COLOR || t == TEXTURE_GLOW,
+            .images = &image,
+            .imageCount = 1
+          });
 
-            if (!model->textures[index]) goto fail;
-          }
+          if (!model->textures[index]) goto fail;
+        }
 
-          *texture = model->textures[index];
+        if (!lovrMaterialSetTexture(material, t, model->textures[index])) {
+          goto fail;
         }
       }
-
-      model->materials[i] = lovrMaterialCreate(&material);
-      lovrAssertGoto(fail, model->materials[i], "Failed to create model material: %s", lovrGetError());
     }
   }
 
@@ -5507,8 +5871,18 @@ Model* lovrModelClone(Model* parent) {
 
   ModelMetadata* meta = &model->meta;
 
-  model->textures = parent->textures;
-  model->materials = parent->materials;
+  model->textures = lovrMalloc(meta->imageCount * sizeof(Texture*));
+  model->materials = lovrMalloc(meta->materialCount * sizeof(Material*));
+  memcpy(model->textures, parent->textures, meta->imageCount * sizeof(Texture*));
+  memcpy(model->materials, parent->materials, meta->materialCount * sizeof(Material*));
+
+  for (uint32_t i = 0; i < meta->imageCount; i++) {
+    lovrRetain(model->textures[i]);
+  }
+
+  for (uint32_t i = 0; i < meta->materialCount; i++) {
+    lovrRetain(model->materials[i]);
+  }
 
   model->rawVertexBuffer = parent->rawVertexBuffer;
   model->indexBuffer = parent->indexBuffer;
@@ -5562,6 +5936,15 @@ Model* lovrModelClone(Model* parent) {
 
 void lovrModelDestroy(void* ref) {
   Model* model = ref;
+  ModelMetadata* meta = &model->meta;
+  for (uint32_t i = 0; i < meta->materialCount; i++) {
+    lovrRelease(model->materials[i], lovrMaterialDestroy);
+  }
+  for (uint32_t i = 0; i < meta->imageCount; i++) {
+    lovrRelease(model->textures[i], lovrTextureDestroy);
+  }
+  lovrFree(model->materials);
+  lovrFree(model->textures);
   if (model->parent) {
     lovrRelease(model->parent, lovrModelDestroy);
     lovrRelease(model->vertexBuffer, lovrBufferDestroy);
@@ -5572,17 +5955,6 @@ void lovrModelDestroy(void* ref) {
     lovrFree(model->meshes);
     lovrFree(model);
     return;
-  }
-  ModelMetadata* meta = &model->meta;
-  if (model->materials) {
-    for (uint32_t i = 0; i < meta->materialCount; i++) {
-      lovrRelease(model->materials[i], lovrMaterialDestroy);
-    }
-    for (uint32_t i = 0; i < meta->imageCount; i++) {
-      lovrRelease(model->textures[i], lovrTextureDestroy);
-    }
-    lovrFree(model->materials);
-    lovrFree(model->textures);
   }
   if (model->meshes) {
     for (uint32_t i = 0; i < meta->meshCount; i++) {
@@ -5793,7 +6165,7 @@ void lovrModelSetBlendShapeWeight(Model* model, uint32_t index, float weight) {
   model->blendShapesDirty = true;
 }
 
-void lovrModelGetNodeTransform(Model* model, uint32_t node, float position[3], float scale[3], float rotation[4], OriginType origin) {
+void lovrModelGetNodeTransform(Model* model, uint32_t node, float* position, float* scale, float* rotation, int origin) {
   if (origin == ORIGIN_PARENT) {
     vec3_init(position, model->localTransforms[node].position);
     vec3_init(scale, model->localTransforms[node].scale);
@@ -5809,7 +6181,7 @@ void lovrModelGetNodeTransform(Model* model, uint32_t node, float position[3], f
   }
 }
 
-void lovrModelSetNodeTransform(Model* model, uint32_t node, float position[3], float scale[3], float rotation[4], float alpha) {
+void lovrModelSetNodeTransform(Model* model, uint32_t node, float* position, float* scale, float* rotation, float alpha) {
   if (alpha <= 0.f) return;
 
   NodeTransform* transform = &model->localTransforms[node];
@@ -5877,7 +6249,7 @@ Mesh* lovrModelGetMesh(Model* model, uint32_t index) {
       default: lovrUnreachable();
     }
 
-    if (model->materials && part->material != ~0u) {
+    if (part->material != ~0u) {
       lovrMeshSetMaterial(mesh, model->materials[part->material]);
     }
 
@@ -5897,10 +6269,20 @@ Texture* lovrModelGetTexture(Model* model, uint32_t index) {
   return model->textures[index];
 }
 
-Material* lovrModelGetMaterial(Model* model, uint32_t index) {
+bool lovrModelGetMaterial(Model* model, uint32_t index, Material** material) {
   uint32_t count = model->meta.materialCount;
   lovrCheck(index < count, "Invalid material index '%d' (Model has %d material%s)", index + 1, count, count == 1 ? "" : "s");
-  return model->materials[index];
+  *material = model->materials[index];
+  return true;
+}
+
+bool lovrModelSetMaterial(Model* model, uint32_t index, Material* material) {
+  uint32_t count = model->meta.materialCount;
+  lovrCheck(index < count, "Invalid material index '%d' (Model has %d material%s)", index + 1, count, count == 1 ? "" : "s");
+  lovrRelease(model->materials[index], lovrMaterialDestroy);
+  model->materials[index] = material;
+  lovrRetain(material);
+  return true;
 }
 
 static bool lovrModelAnimateVertices(Model* model) {
@@ -6028,7 +6410,7 @@ static bool lovrModelAnimateVertices(Model* model) {
 
       if (skin != prevSkin) {
         uint32_t align = state.limits.uniformBufferAlign;
-        BufferView view = getBuffer(GPU_BUFFER_STREAM, skin->jointCount * 16 * sizeof(float), align);
+        BufferView view = getBuffer(GPU_BUFFER_STREAM, 256 * 16 * sizeof(float), align);
         if (!view.buffer) return mtx_unlock(&state.lock), false;
         bindings[3].buffer = (gpu_buffer_binding) { view.buffer, view.offset, view.extent };
 
@@ -6197,7 +6579,7 @@ bool lovrModelBuildRaytracer(Model* model) {
       .prev = GPU_PHASE_TREE_BUILD,
       .next = GPU_PHASE_TREE_BUILD,
       .flush = GPU_CACHE_TREE_WRITE,
-      .clear = GPU_CACHE_TREE_WRITE
+      .clear = GPU_CACHE_TREE_READ | GPU_CACHE_TREE_WRITE
     };
   }
 
@@ -6366,14 +6748,14 @@ bool lovrRaytracerBuild(Raytracer* raytracer) {
   gpu_barrier barriers[2];
   uint32_t count = 0;
 
-  barriers[count++] = syncStream(&raytracer->sync, GPU_PHASE_TREE_BUILD, update ? (GPU_CACHE_TREE_READ | GPU_CACHE_TREE_WRITE) : GPU_CACHE_TREE_WRITE);
+  barriers[count++] = syncStream(&raytracer->sync, GPU_PHASE_TREE_BUILD, GPU_CACHE_TREE_READ | GPU_CACHE_TREE_WRITE);
 
   if (state.pendingTreeBuild) {
     barriers[count++] = (gpu_barrier) {
       .prev = GPU_PHASE_TREE_BUILD,
       .next = GPU_PHASE_TREE_BUILD,
       .flush = GPU_CACHE_TREE_WRITE,
-      .clear = update ? (GPU_CACHE_TREE_READ | GPU_CACHE_TREE_WRITE) : GPU_CACHE_TREE_WRITE
+      .clear = GPU_CACHE_TREE_READ | GPU_CACHE_TREE_WRITE
     };
     state.pendingTreeBuild = false;
   }
@@ -6427,12 +6809,12 @@ Readback* lovrReadbackCreateBuffer(Buffer* buffer, uint32_t offset, uint32_t ext
 }
 
 Readback* lovrReadbackCreateTexture(Texture* texture, uint32_t offset[4], uint32_t extent[3]) {
-  if (extent[0] == ~0u) extent[0] = texture->info.width - offset[0];
-  if (extent[1] == ~0u) extent[1] = texture->info.height - offset[1];
+  if (extent[0] == ~0u) extent[0] = MAX(texture->info.width >> offset[3], 1) - offset[0];
+  if (extent[1] == ~0u) extent[1] = MAX(texture->info.height >> offset[3], 1) - offset[1];
   lovrCheck(extent[2] == 1, "Currently, only one layer can be read from a Texture");
   lovrCheck(texture->info.samples == 1, "Can't get pixels of a multisampled texture");
   lovrCheck(texture->info.usage & TEXTURE_TRANSFER, "Texture must be created with the 'transfer' usage to read from it");
-  if (!checkTextureBounds(&texture->info, offset, extent)) return NULL;
+  if (!checkTextureRegion(&texture->info, offset, extent)) return NULL;
   Image* image = lovrImageCreateRaw(extent[0], extent[1], texture->info.format, texture->info.srgb);
   lovrAssert(image, "Failed to create image: %s", lovrGetError());
   mtx_lock(&state.lock);
@@ -6451,11 +6833,16 @@ Readback* lovrReadbackCreateTexture(Texture* texture, uint32_t offset[4], uint32
 
 // Note that this is currently only called from within lovrGraphicsSubmit, so we don't need to lock,
 // because it's already holding the lock
-static Readback* lovrReadbackCreateTimestamp(TimingInfo* times, uint32_t count, BufferView buffer) {
+static Readback* lovrReadbackCreateTimestamp(Pass** passes, uint32_t count) {
+  BufferView view = getBuffer(GPU_BUFFER_DOWNLOAD, count * 2 * sizeof(uint64_t), 8);
+  if (!view.buffer) return NULL;
   Readback* readback = lovrReadbackCreate(READBACK_TIMESTAMP);
-  readback->view = buffer;
-  readback->times = times;
+  readback->passes = lovrMalloc(count * sizeof(Pass*));
+  memcpy(readback->passes, passes, count * sizeof(Pass*));
+  for (uint32_t i = 0; i < count; i++) lovrRetain(passes[i]);
+  readback->timing = lovrMalloc(count * sizeof(Timing));
   readback->count = count;
+  readback->view = view;
   return readback;
 }
 
@@ -6471,9 +6858,10 @@ void lovrReadbackDestroy(void* ref) {
       break;
     case READBACK_TIMESTAMP:
       for (uint32_t i = 0; i < readback->count; i++) {
-        lovrRelease(readback->times[i].pass, lovrPassDestroy);
+        lovrRelease(readback->passes[i], lovrPassDestroy);
       }
-      lovrFree(readback->times);
+      lovrFree(readback->passes);
+      lovrFree(readback->timing);
       break;
     default: break;
   }
@@ -6492,11 +6880,26 @@ bool lovrReadbackPoll(Readback* readback) {
         memcpy(data, readback->view.pointer, size);
         break;
       case READBACK_TIMESTAMP:;
-        uint32_t* timestamps = readback->view.pointer;
+        uint64_t* timestamps = readback->view.pointer;
+        double offset = state.device.timestampOffset ? state.device.timestampOffset - lovrTimerGetEpoch() : 0.;
+
         for (uint32_t i = 0; i < readback->count; i++) {
-          Pass* pass = readback->times[i].pass;
-          pass->stats.submitTime = readback->times[i].cpuTime;
-          pass->stats.gpuTime = (timestamps[2 * i + 1] - timestamps[2 * i + 0]) * state.limits.timestampPeriod / 1e9;
+          uint64_t start = timestamps[2 * i + 0];
+          uint64_t finish = timestamps[2 * i + 1];
+
+          readback->timing[i].duration = (finish - start) * state.device.timestampScale;
+
+          if (offset) {
+            readback->timing[i].start = offset + start * state.device.timestampScale;
+            readback->timing[i].finish = offset + finish * state.device.timestampScale;
+          } else {
+            readback->timing[i].start = 0.;
+            readback->timing[i].finish = 0.;
+          }
+
+          // Deprecated
+          readback->passes[i]->stats.submitTime = readback->timing[i].submit;
+          readback->passes[i]->stats.gpuTime = readback->timing[i].duration;
         }
         break;
       default: break;
@@ -6546,6 +6949,14 @@ Blob* lovrReadbackGetBlob(Readback* readback) {
 
 Image* lovrReadbackGetImage(Readback* readback) {
   return lovrReadbackPoll(readback) ? readback->image : NULL;
+}
+
+bool lovrReadbackGetTimestamps(Readback* readback, Pass*** passes, Timing** timing, uint32_t* count) {
+  lovrCheck(readback->type == READBACK_TIMESTAMP, "Invalid Readback type");
+  *passes = readback->passes;
+  *timing = readback->timing;
+  *count = readback->count;
+  return true;
 }
 
 // Pass
@@ -6666,8 +7077,9 @@ void lovrPassDestroy(void* ref) {
   lovrPassSetCanvas(pass, NULL);
   lovrRelease(pass->tally.buffer, lovrBufferDestroy);
   if (pass->tally.gpu) {
-    gpu_tally_destroy(pass->tally.gpu);
     lovrRelease(pass->tally.tempBuffer, lovrBufferDestroy);
+    gpu_tally_destroy(pass->tally.gpu);
+    lovrFree(pass->tally.gpu);
   }
   destroyBuffers(&pass->buffers);
   lovrFree(pass->allocator.memory);
@@ -6699,6 +7111,8 @@ void lovrPassReset(Pass* pass) {
   pass->transformIndex = 0;
   mat4_identity(pass->transform);
 
+  Canvas* canvas = &pass->canvas;
+
   pass->pipelineIndex = 0;
   memset(pass->pipeline, 0, sizeof(Pipeline));
   pass->pipeline->mode = DRAW_TRIANGLES;
@@ -6708,7 +7122,7 @@ void lovrPassReset(Pass* pass) {
   pass->pipeline->color[2] = 1.f;
   pass->pipeline->color[3] = 1.f;
   pass->pipeline->info.depth.test = GPU_COMPARE_GEQUAL;
-  pass->pipeline->info.depth.write = true;
+  pass->pipeline->info.depth.write = canvas->readonlyDepth ? false : true;
   pass->pipeline->info.stencil.testMask = 0xff;
   pass->pipeline->info.stencil.writeMask = 0xff;
 
@@ -6716,8 +7130,6 @@ void lovrPassReset(Pass* pass) {
     lovrPassSetBlendMode(pass, i, BLEND_ALPHA, BLEND_ALPHA_MULTIPLY);
     pass->pipeline->info.color[i].mask = 0xf;
   }
-
-  Canvas* canvas = &pass->canvas;
 
   for (uint32_t i = 0; i < 4 && canvas->color[i].texture; i++) {
     pass->pipeline->info.color[i].format = (gpu_texture_format) canvas->color[i].texture->info.format;
@@ -6852,7 +7264,7 @@ bool lovrPassSetCanvas(Pass* pass, Canvas* canvas) {
       TextureInfo* resolve = &depth->resolve->info;
       lovrCheck(state.features.depthResolve, "This GPU does not support resolving depth textures");
       lovrCheck(resolve->format == info->format, "Depth resolve texture format does not match main depth texture format");
-      lovrCheck(resolve->usage & TEXTURE_RENDER, "Depth resolve texture format does not match main depth texture format");
+      lovrCheck(resolve->usage & TEXTURE_RENDER, "Texture must be created with the 'render' usage to render to it");
       lovrCheck(resolve->width == texture->width, "Canvas texture sizes must match");
       lovrCheck(resolve->height == texture->height, "Canvas texture sizes must match");
       lovrCheck(resolve->layers == texture->layers, "Canvas texture layer counts match");
@@ -6874,6 +7286,7 @@ bool lovrPassSetCanvas(Pass* pass, Canvas* canvas) {
   compatible &= pass->height == texture->height;
   compatible &= pass->views == texture->layers;
   compatible &= pass->canvas.samples == samples;
+  compatible &= pass->canvas.foveationOffset == canvas->foveationOffset;
 
   for (uint32_t i = 0; i < 4 && color[i].texture; i++) {
     const TextureInfo* self = &color[i].texture->info;
@@ -6893,7 +7306,7 @@ bool lovrPassSetCanvas(Pass* pass, Canvas* canvas) {
     }
 
     // Otherwise, make a new temporary texture
-    tempColorTextures[i] = createTemporaryTexture(texture, self->format, self->srgb, samples);
+    tempColorTextures[i] = createTemporaryTexture(texture, self->format, self->srgb, canvas->foveationOffset, samples);
 
     if (!tempColorTextures[i]) {
       for (uint32_t j = 0; j < i; j++) {
@@ -6912,11 +7325,12 @@ bool lovrPassSetCanvas(Pass* pass, Canvas* canvas) {
     const TextureInfo* other = pass->canvas.depth.texture ? &pass->canvas.depth.texture->info : NULL;
 
     lovrCheck(target->depth.load != GPU_LOAD_OP_KEEP, "When clear is set to false, canvas texture sample count must match the sample count of the pass");
+    lovrCheck(!canvas->readonlyDepth, "Unable to use a temporary depth texture with readonly depth");
 
     if (compatible && ((other && other->samples == 1 && other->format == format) || pass->canvas.depthFormat == format)) {
       tempDepthTexture = target->depth.texture;
     } else {
-      tempDepthTexture = createTemporaryTexture(texture, format, false, samples);
+      tempDepthTexture = createTemporaryTexture(texture, format, false, canvas->foveationOffset, samples);
 
       if (!tempDepthTexture) {
         for (uint32_t i = 0; i < 4; i++) {
@@ -6996,17 +7410,20 @@ bool lovrPassSetCanvas(Pass* pass, Canvas* canvas) {
     if (tempDepthTexture) {
       target->depth.texture = tempDepthTexture;
       target->depth.resolve = canvas->depth.texture ? canvas->depth.texture->renderView : NULL;
-      target->depth.save = GPU_SAVE_OP_DISCARD;
+      target->depth.save = target->depth.stencilSave = GPU_SAVE_OP_DISCARD;
+      target->depth.readonly = false;
       pass->tempDepth = true;
     } else {
       target->depth.texture = canvas->depth.texture->renderView;
       target->depth.resolve = canvas->depth.resolve ? canvas->depth.resolve->renderView : NULL;
       target->depth.save = canvas->depth.resolve ? GPU_SAVE_OP_DISCARD : GPU_SAVE_OP_KEEP;
       target->depth.stencilSave = target->depth.save;
+      target->depth.readonly = canvas->readonlyDepth;
     }
   } else {
     target->depth.texture = NULL;
     target->depth.resolve = NULL;
+    target->depth.readonly = false;
   }
 
   target->foveation = canvas->foveation ? canvas->foveation->gpu : NULL;
@@ -7031,6 +7448,7 @@ void lovrPassGetClear(Pass* pass, LoadAction loads[4], float clears[4][4], LoadA
 }
 
 bool lovrPassSetClear(Pass* pass, LoadAction loads[4], float clears[4][4], LoadAction depthLoad, float depthClear) {
+  lovrCheck(depthLoad != LOAD_KEEP || !pass->tempDepth, "Can not set depth clear to false unless canvas texture sample count matches pass sample count (try setting pass sample count to 1)");
   gpu_canvas* target = &pass->target;
   for (uint32_t i = 0; i < 4 && pass->canvas.color[i].texture; i++) {
     lovrCheck(loads[i] != LOAD_KEEP || !pass->tempColor[i], "Can not set clear to false unless canvas texture sample count matches pass sample count (try setting pass sample count to 1)");
@@ -7047,7 +7465,6 @@ bool lovrPassSetClear(Pass* pass, LoadAction loads[4], float clears[4][4], LoadA
   target->depth.load = (gpu_load_op) depthLoad;
   target->depth.stencilLoad = (gpu_load_op) depthLoad;
   target->depth.clear = depthLoad == LOAD_CLEAR ? depthClear : 0.f;
-  lovrCheck(depthLoad != LOAD_KEEP || !pass->tempDepth, "Can not set depth clear to false unless canvas texture sample count matches pass sample count (try setting pass sample count to 1)");
   return true;
 }
 
@@ -7118,8 +7535,8 @@ bool lovrPassSetProjection(Pass* pass, uint32_t index, float projection[16]) {
 
 bool lovrPassGetViewRay(Pass* pass, uint32_t view, uint32_t x, uint32_t y, float position[3], float direction[3]) {
   lovrCheck(view < pass->views, "Invalid view index '%d'", view + 1);
-  x = CLAMP(x, 0, pass->width);
-  y = CLAMP(y, 0, pass->height);
+  x = MIN(x, pass->width);
+  y = MIN(y, pass->height);
   float worldFromClip[16];
   Camera* camera = pass->cameras + (pass->cameraCount - 1) * pass->views + view;
   mat4_invert(mat4_mul(mat4_init(worldFromClip, camera->projection), camera->viewMatrix));
@@ -7285,9 +7702,11 @@ void lovrPassSetDepthTest(Pass* pass, CompareMode test) {
   pass->pipeline->info.depth.test = (gpu_compare_mode) test;
 }
 
-void lovrPassSetDepthWrite(Pass* pass, bool write) {
+bool lovrPassSetDepthWrite(Pass* pass, bool write) {
+  lovrCheck(!pass->canvas.readonlyDepth || !write, "Readonly depth requires depth write to be false");
   pass->pipeline->dirty |= pass->pipeline->info.depth.write != write;
   pass->pipeline->info.depth.write = write;
+  return true;
 }
 
 void lovrPassSetDepthOffset(Pass* pass, float offset, float sloped) {
@@ -7498,6 +7917,8 @@ bool lovrPassSetStencilWrite(Pass* pass, StencilAction actions[3], uint8_t value
   if (hasReplace && pass->pipeline->info.stencil.test != GPU_COMPARE_NONE) {
     lovrCheck(value == pass->pipeline->info.stencil.value, "When stencil write is 'replace' and stencil test is active, their values must match");
   }
+  bool readonly = actions[0] == STENCIL_KEEP && actions[1] == STENCIL_KEEP && actions[2] == STENCIL_KEEP;
+  lovrCheck(!pass->canvas.readonlyDepth || readonly, "Readonly depth requires stencil write to be false");
   pass->pipeline->info.stencil.failOp = (gpu_stencil_op) actions[0];
   pass->pipeline->info.stencil.depthFailOp = (gpu_stencil_op) actions[1];
   pass->pipeline->info.stencil.passOp = (gpu_stencil_op) actions[2];
@@ -7594,7 +8015,7 @@ bool lovrPassSendTexture(Pass* pass, const char* name, size_t length, Texture** 
 
   lovrCheck(shader->textureMask & (1u << slot), "Trying to send a Texture to '%s', but the active Shader doesn't have a Texture in that slot", name);
   bool storage = shader->storageMask & (1u << slot);
-  bool uint = resource->textureFlags & SPV_TEXTURE_UNSIGNED;
+  bool uint = resource->sampleType == SPV_U32;
 
   for (uint32_t i = 0; i < count; i++) {
     if (resource->textureFlags & SPV_TEXTURE_MULTISAMPLE) {
@@ -7603,8 +8024,11 @@ bool lovrPassSendTexture(Pass* pass, const char* name, size_t length, Texture** 
       lovrCheck(textures[i]->info.samples == 1, "Shader variable '%s' is not a multisampled texture, but this texture is multisampled", name);
     }
 
+    lovrCheck(textures[i]->info.type == resource->textureType, "Texture type for shader variable '%s' must match the declared texture type", name);
+
     if (storage) {
       lovrCheck(textures[i]->info.usage & TEXTURE_STORAGE, "Textures must be created with the 'storage' usage to send them to image variables in shaders");
+      lovrCheck(textures[i]->info.format == resource->storageFormat, "Trying to send a storage texture to '%s', but its format does not match the format declared in the shader", name);
     } else {
       lovrCheck(textures[i]->info.usage & TEXTURE_SAMPLE, "Textures must be created with the 'sample' usage to send them to sampler variables in shaders");
       if (uint) {
@@ -7612,6 +8036,14 @@ bool lovrPassSendTexture(Pass* pass, const char* name, size_t length, Texture** 
       } else {
         lovrCheck(textures[i]->sampleViewFloat, "Trying to send an integer texture to a floating point sampler");
       }
+    }
+
+    if (textures[i]->info.usage & TEXTURE_RENDER) {
+      for (uint32_t j = 0; j < COUNTOF(pass->canvas.color) && pass->canvas.color[j].texture; j++) {
+        lovrCheck(pass->canvas.color[j].texture != textures[i], "Trying to send a texture to a shader while rendering to it");
+      }
+
+      lovrCheck(pass->canvas.readonlyDepth || pass->canvas.depth.texture != textures[i], "Trying to send a depth texture to a shader while rendering to it, but the depth texture wasn't marked readonly in Pass:setCanvas");
     }
   }
 
@@ -7703,6 +8135,7 @@ bool lovrPassSendData(Pass* pass, const char* name, size_t length, void** data, 
 static void lovrPassResolvePipeline(Pass* pass, DrawInfo* info, Draw* draw, Draw* prev) {
   Pipeline* pipeline = pass->pipeline;
   Shader* shader = draw->shader;
+  bool disableCulling = false;
 
   if (pipeline->info.drawMode != (gpu_draw_mode) info->mode) {
     pipeline->info.drawMode = (gpu_draw_mode) info->mode;
@@ -7714,6 +8147,11 @@ static void lovrPassResolvePipeline(Pass* pass, DrawInfo* info, Draw* draw, Draw
     pipeline->info.flags = NULL;
     pipeline->info.flagCount = 0;
     pipeline->dirty = true;
+  }
+
+  if (pipeline->info.rasterizer.cullMode != GPU_CULL_NONE && draw->material->data.doubleSided) {
+    if (prev) pipeline->dirty |= !prev->material->data.doubleSided;
+    disableCulling = true;
   }
 
   // Vertex formats
@@ -7781,6 +8219,7 @@ static void lovrPassResolvePipeline(Pass* pass, DrawInfo* info, Draw* draw, Draw
     pipeline->dirty = false;
     draw->pipelineInfo = lovrPassAllocate(pass, sizeof(gpu_pipeline_info));
     memcpy(draw->pipelineInfo, &pipeline->info, sizeof(pipeline->info));
+    if (disableCulling) draw->pipelineInfo->rasterizer.cullMode = GPU_CULL_NONE;
     draw->pipeline = NULL;
   } else {
     draw->pipelineInfo = prev->pipelineInfo;
@@ -8604,10 +9043,11 @@ bool lovrPassCylinder(Pass* pass, float* transform, bool capped, float angle1, f
   // Tube
   for (uint32_t i = 0; i <= segments; i++) {
     float theta = angle1 + i * angleShift;
-    float x = cosf(theta) * .5f;
-    float y = sinf(theta) * .5f;
-    *vertices++ = (ShapeVertex) { { x, y, -.5f }, { x, y, 0.f }, { x + .5f, .5f - y } };
-    *vertices++ = (ShapeVertex) { { x, y,  .5f }, { x, y, 0.f }, { x + .5f, .5f - y } };
+    float x = cosf(theta);
+    float y = sinf(theta);
+    float u = (float) i / segments;
+    *vertices++ = (ShapeVertex) { { x, y, -.5f }, { x, y, 0.f }, { u, 1.f } };
+    *vertices++ = (ShapeVertex) { { x, y,  .5f }, { x, y, 0.f }, { u, 0.f } };
   }
 
   // Tube quads
@@ -8629,10 +9069,10 @@ bool lovrPassCylinder(Pass* pass, float* transform, bool capped, float angle1, f
     // Caps
     for (uint32_t i = 0; i <= segments; i++) {
       float theta = angle1 + i * angleShift;
-      float x = cosf(theta) * .5f;
-      float y = sinf(theta) * .5f;
-      *vertices++ = (ShapeVertex) { { x, y, -.5f }, { 0.f, 0.f, -1.f }, { x + .5f, y - .5f } };
-      *vertices++ = (ShapeVertex) { { x, y,  .5f }, { 0.f, 0.f,  1.f }, { x + .5f, y - .5f } };
+      float x = cosf(theta);
+      float y = sinf(theta);
+      *vertices++ = (ShapeVertex) { { x, y, -.5f }, { 0.f, 0.f, -1.f }, { .5f - x * .5f, .5f - y * .5f } };
+      *vertices++ = (ShapeVertex) { { x, y,  .5f }, { 0.f, 0.f,  1.f }, { .5f + x * .5f, .5f - y * .5f } };
     }
 
     // Cap wedges
@@ -8919,6 +9359,11 @@ bool lovrPassText(Pass* pass, ColoredString* strings, uint32_t count, float* tra
     return false;
   }
 
+  if (glyphCount == 0) {
+    stackPop(&thread.stack, stack);
+    return true;
+  }
+
   mat4_scale(transform, scale, scale, scale);
   float offset = -ascent + valign / 2.f * (leading * lineCount);
   mat4_translate(transform, 0.f, flip ? -offset : offset, 0.f);
@@ -8956,35 +9401,85 @@ bool lovrPassText(Pass* pass, ColoredString* strings, uint32_t count, float* tra
 }
 
 bool lovrPassSkybox(Pass* pass, Texture* texture) {
-  Material* material = NULL;
+  if (texture && texture->info.type == TEXTURE_CUBE) {
+    Shader* shader = pass->pipeline->shader;
 
-  if (texture && (material = lovrTextureToMaterial(texture)) == NULL) {
-    return false;
+    if (!shader) {
+      Shader* builtin = lovrGraphicsGetDefaultShader(SHADER_CUBEMAP);
+      if (!builtin) return false;
+      lovrPassSetShader(pass, builtin);
+    }
+
+    if (!lovrPassSendTexture(pass, "SkyboxTexture", strlen("SkyboxTexture"), &texture, 1)) {
+      lovrPassSetShader(pass, shader);
+      return false;
+    }
+
+    bool success = lovrPassDraw(pass, &(DrawInfo) {
+      .mode = DRAW_TRIANGLES,
+      .vertex.format = VERTEX_EMPTY,
+      .count = 6
+    });
+
+    if (!shader) lovrPassSetShader(pass, NULL);
+
+    return success;
+  } else {
+    Material* material = NULL;
+
+    if (texture && (material = lovrTextureToMaterial(texture)) == NULL) {
+      return false;
+    }
+
+    return lovrPassDraw(pass, &(DrawInfo) {
+      .mode = DRAW_TRIANGLES,
+      .shader = SHADER_EQUIRECT,
+      .material = material,
+      .vertex.format = VERTEX_EMPTY,
+      .count = 6
+    });
   }
-
-  return lovrPassDraw(pass, &(DrawInfo) {
-    .mode = DRAW_TRIANGLES,
-    .shader = !texture || texture->info.type == TEXTURE_2D ? SHADER_EQUIRECT : SHADER_CUBEMAP,
-    .material = material,
-    .vertex.format = VERTEX_EMPTY,
-    .count = 6
-  });
 }
 
 bool lovrPassFill(Pass* pass, Texture* texture) {
-  Material* material = NULL;
+  if (texture && texture->info.type == TEXTURE_ARRAY) {
+    Shader* shader = pass->pipeline->shader;
 
-  if (texture && (material = lovrTextureToMaterial(texture)) == NULL) {
-    return false;
+    if (!shader) {
+      Shader* builtin = lovrGraphicsGetDefaultShader(SHADER_FILL_ARRAY);
+      if (!builtin) return false;
+      lovrPassSetShader(pass, builtin);
+    }
+
+    if (!lovrPassSendTexture(pass, "ArrayTexture", strlen("ArrayTexture"), &texture, 1)) {
+      lovrPassSetShader(pass, shader);
+      return false;
+    }
+
+    bool success = lovrPassDraw(pass, &(DrawInfo) {
+      .mode = DRAW_TRIANGLES,
+      .vertex.format = VERTEX_EMPTY,
+      .count = 3
+    });
+
+    if (!shader) lovrPassSetShader(pass, NULL);
+
+    return success;
+  } else {
+    Material* material = NULL;
+
+    if (texture && (material = lovrTextureToMaterial(texture)) == NULL) {
+      return false;
+    }
+
+    return lovrPassDraw(pass, &(DrawInfo) {
+      .mode = DRAW_TRIANGLES,
+      .shader = SHADER_FILL_2D,
+      .material = material,
+      .vertex.format = VERTEX_EMPTY,
+      .count = 3
+    });
   }
-
-  return lovrPassDraw(pass, &(DrawInfo) {
-    .mode = DRAW_TRIANGLES,
-    .shader = texture && texture->info.type == TEXTURE_ARRAY ? SHADER_FILL_ARRAY : SHADER_FILL_2D,
-    .material = material,
-    .vertex.format = VERTEX_EMPTY,
-    .count = 3
-  });
 }
 
 bool lovrPassMonkey(Pass* pass, float* transform) {
@@ -9075,7 +9570,7 @@ static bool drawNode(Pass* pass, Model* model, uint32_t index, uint32_t instance
 
       DrawInfo draw = {
         .mode = part->mode == DRAW_POINT_LIST ? DRAW_POINTS : part->mode == DRAW_LINE_LIST ? DRAW_LINES : DRAW_TRIANGLES,
-        .material = model->materials && part->material != ~0u ? model->materials[part->material] : NULL,
+        .material = part->material != ~0u ? model->materials[part->material] : NULL,
         .transform = node->skin == ~0u ? globalTransform : NULL,
         .bounds = bounds,
         .vertex.buffer = model->vertexBuffer,
@@ -9150,11 +9645,20 @@ bool lovrPassDrawPart(Pass* pass, Model* model, uint32_t meshIndex, uint32_t par
   for (uint32_t i = 0; i < partCount; i++) {
     ModelPart* part = &mesh->parts[partIndex + i];
 
+    float bounds[6] = {
+      (part->bounds[0] + part->bounds[1]) / 2.f,
+      (part->bounds[2] + part->bounds[3]) / 2.f,
+      (part->bounds[4] + part->bounds[5]) / 2.f,
+      (part->bounds[1] - part->bounds[0]) / 2.f,
+      (part->bounds[3] - part->bounds[2]) / 2.f,
+      (part->bounds[5] - part->bounds[4]) / 2.f
+    };
+
     DrawInfo draw = {
       .mode = part->mode == DRAW_POINT_LIST ? DRAW_POINTS : part->mode == DRAW_LINE_LIST ? DRAW_LINES : DRAW_TRIANGLES,
-      .material = model->materials && part->material != ~0u ? model->materials[part->material] : NULL,
+      .material = part->material != ~0u ? model->materials[part->material] : NULL,
       .transform = transform, // TODO fix skinned mesh transforms?
-      .bounds = part->bounds,
+      .bounds = bounds,
       .vertex.buffer = model->vertexBuffer,
       .index.buffer = mesh->indexCount > 0 ? model->indexBuffer : NULL,
       .start = (mesh->indexCount > 0 ? mesh->indexOffset : mesh->vertexOffset) + part->start,
@@ -9332,7 +9836,7 @@ bool lovrPassBeginTally(Pass* pass, uint32_t* index) {
     lovrAssert(gpu_tally_init(pass->tally.gpu, &tallyInfo), "Failed to create tally: %s", gpu_get_error());
 
     BufferInfo bufferInfo = {
-      .size = MAX_TALLIES * state.limits.renderSize[2] * sizeof(uint32_t)
+      .size = MAX_TALLIES * state.limits.renderSize[2] * sizeof(uint64_t)
     };
 
     pass->tally.tempBuffer = lovrBufferCreate(&bufferInfo, NULL);
@@ -9534,11 +10038,6 @@ static void destroyBuffers(BufferAllocator* allocator) {
   }
 }
 
-static int u64cmp(const void* a, const void* b) {
-  uint64_t x = *(uint64_t*) a, y = *(uint64_t*) b;
-  return (x > y) - (x < y);
-}
-
 // Must not hold lock
 static void pollReadbacks(void) {
   while (true) {
@@ -9677,11 +10176,12 @@ static bool getBundles(Layout* layout, gpu_bundle** bundles, uint32_t count) {
   return true;
 }
 
-static gpu_texture* createTemporaryTexture(const TextureInfo* parent, TextureFormat format, bool srgb, uint32_t samples) {
+static gpu_texture* createTemporaryTexture(const TextureInfo* parent, TextureFormat format, bool srgb, bool foveationOffset, uint32_t samples) {
   gpu_texture_info info = {
     .type = parent->type == TEXTURE_2D ? GPU_TEXTURE_2D : GPU_TEXTURE_ARRAY,
     .format = (gpu_texture_format) format,
     .srgb = srgb,
+    .foveationOffset = foveationOffset,
     .size = { parent->width, parent->height, parent->layers },
     .mipmaps = 1,
     .samples = samples,
@@ -9738,16 +10238,15 @@ static bool supportsSRGB(TextureFormat format) {
   }
 }
 
-// Returns number of bytes of a 3D texture region of a given format
-static uint32_t measureTexture(TextureFormat format, uint32_t w, uint32_t h, uint32_t d) {
+static void getBlockSize(TextureFormat format, uint32_t* w, uint32_t* h, uint32_t* size) {
   switch (format) {
-    case FORMAT_R8: return w * h * d;
+    case FORMAT_R8: *w = *h = 1, *size = 1; break;
     case FORMAT_RG8:
     case FORMAT_R16:
     case FORMAT_R16F:
     case FORMAT_RGB565:
     case FORMAT_RGB5A1:
-    case FORMAT_D16: return w * h * d * 2;
+    case FORMAT_D16: *w = *h = 1, *size = 2; break;
     case FORMAT_RGBA8:
     case FORMAT_BGRA8:
     case FORMAT_RG16:
@@ -9757,49 +10256,62 @@ static uint32_t measureTexture(TextureFormat format, uint32_t w, uint32_t h, uin
     case FORMAT_RGB10A2:
     case FORMAT_D24:
     case FORMAT_D24S8:
-    case FORMAT_D32F: return w * h * d * 4;
-    case FORMAT_D32FS8: return w * h * d * 5;
+    case FORMAT_D32F: *w = *h = 1, *size = 4; break;
+    case FORMAT_D32FS8: *w = *h = 1, *size = 5; break;
     case FORMAT_RGBA16:
     case FORMAT_RGBA16F:
-    case FORMAT_RG32F: return w * h * d * 8;
-    case FORMAT_RGBA32F: return w * h * d * 16;
-    case FORMAT_BC1: return ((w + 3) / 4) * ((h + 3) / 4) * d * 8;
-    case FORMAT_BC2: return ((w + 3) / 4) * ((h + 3) / 4) * d * 16;
-    case FORMAT_BC3: return ((w + 3) / 4) * ((h + 3) / 4) * d * 16;
-    case FORMAT_BC4U: return ((w + 3) / 4) * ((h + 3) / 4) * d * 8;
-    case FORMAT_BC4S: return ((w + 3) / 4) * ((h + 3) / 4) * d * 8;
-    case FORMAT_BC5U: return ((w + 3) / 4) * ((h + 3) / 4) * d * 16;
-    case FORMAT_BC5S: return ((w + 3) / 4) * ((h + 3) / 4) * d * 16;
-    case FORMAT_BC6UF: return ((w + 3) / 4) * ((h + 3) / 4) * d * 16;
-    case FORMAT_BC6SF: return ((w + 3) / 4) * ((h + 3) / 4) * d * 16;
-    case FORMAT_BC7: return ((w + 3) / 4) * ((h + 3) / 4) * d * 16;
-    case FORMAT_ASTC_4x4: return ((w + 3) / 4) * ((h + 3) / 4) * d * 16;
-    case FORMAT_ASTC_5x4: return ((w + 4) / 5) * ((h + 3) / 4) * d * 16;
-    case FORMAT_ASTC_5x5: return ((w + 4) / 5) * ((h + 4) / 5) * d * 16;
-    case FORMAT_ASTC_6x5: return ((w + 5) / 6) * ((h + 4) / 5) * d * 16;
-    case FORMAT_ASTC_6x6: return ((w + 5) / 6) * ((h + 5) / 6) * d * 16;
-    case FORMAT_ASTC_8x5: return ((w + 7) / 8) * ((h + 4) / 5) * d * 16;
-    case FORMAT_ASTC_8x6: return ((w + 7) / 8) * ((h + 5) / 6) * d * 16;
-    case FORMAT_ASTC_8x8: return ((w + 7) / 8) * ((h + 7) / 8) * d * 16;
-    case FORMAT_ASTC_10x5: return ((w + 9) / 10) * ((h + 4) / 5) * d * 16;
-    case FORMAT_ASTC_10x6: return ((w + 9) / 10) * ((h + 5) / 6) * d * 16;
-    case FORMAT_ASTC_10x8: return ((w + 9) / 10) * ((h + 7) / 8) * d * 16;
-    case FORMAT_ASTC_10x10: return ((w + 9) / 10) * ((h + 9) / 10) * d * 16;
-    case FORMAT_ASTC_12x10: return ((w + 11) / 12) * ((h + 9) / 10) * d * 16;
-    case FORMAT_ASTC_12x12: return ((w + 11) / 12) * ((h + 11) / 12) * d * 16;
+    case FORMAT_RG32F: *w = *h = 1, *size = 8; break;
+    case FORMAT_RGBA32F: *w = *h = 1, *size = 16; break;
+    case FORMAT_BC1:
+    case FORMAT_BC4U:
+    case FORMAT_BC4S: *w = *h = 4, *size = 8; break;
+    case FORMAT_BC2:
+    case FORMAT_BC3:
+    case FORMAT_BC5U:
+    case FORMAT_BC5S:
+    case FORMAT_BC6UF:
+    case FORMAT_BC6SF:
+    case FORMAT_BC7: *w = *h = 4, *size = 16; break;
+    case FORMAT_ASTC_4x4: *w = 4, *h = 4, *size = 16; break;
+    case FORMAT_ASTC_5x4: *w = 5, *h = 4, *size = 16; break;
+    case FORMAT_ASTC_5x5: *w = 5, *h = 5, *size = 16; break;
+    case FORMAT_ASTC_6x5: *w = 6, *h = 5, *size = 16; break;
+    case FORMAT_ASTC_6x6: *w = 6, *h = 6, *size = 16; break;
+    case FORMAT_ASTC_8x5: *w = 8, *h = 5, *size = 16; break;
+    case FORMAT_ASTC_8x6: *w = 8, *h = 6, *size = 16; break;
+    case FORMAT_ASTC_8x8: *w = 8, *h = 8, *size = 16; break;
+    case FORMAT_ASTC_10x5: *w = 10, *h = 5, *size = 16; break;
+    case FORMAT_ASTC_10x6: *w = 10, *h = 6, *size = 16; break;
+    case FORMAT_ASTC_10x8: *w = 10, *h = 8, *size = 16; break;
+    case FORMAT_ASTC_10x10: *w = 10, *h = 10, *size = 16; break;
+    case FORMAT_ASTC_12x10: *w = 12, *h = 10, *size = 16; break;
+    case FORMAT_ASTC_12x12: *w = 12, *h = 12, *size = 16; break;
     default: lovrUnreachable();
   }
 }
 
-// Check if a 3D texture region is within the texture's bounds
-static bool checkTextureBounds(const TextureInfo* info, uint32_t offset[4], uint32_t extent[3]) {
-  uint32_t maxWidth = MAX(info->width >> offset[3], 1);
-  uint32_t maxHeight = MAX(info->height >> offset[3], 1);
-  uint32_t maxLayers = info->type == TEXTURE_3D ? MAX(info->layers >> offset[3], 1) : info->layers;
+// Returns number of bytes of a 3D texture region of a given format
+static uint32_t measureTexture(TextureFormat format, uint32_t w, uint32_t h, uint32_t d) {
+  uint32_t blockWidth, blockHeight, blockSize;
+  getBlockSize(format, &blockWidth, &blockHeight, &blockSize);
+  return ((w + blockWidth - 1) / blockWidth) * ((h + blockHeight - 1) / blockHeight) * d * blockSize;
+}
+
+// Check if a 3D texture region is within the texture's bounds and properly aligned
+static bool checkTextureRegion(const TextureInfo* info, uint32_t offset[4], uint32_t extent[3]) {
+  uint32_t width = MAX(info->width >> offset[3], 1);
+  uint32_t height = MAX(info->height >> offset[3], 1);
+  uint32_t depth = info->type == TEXTURE_3D ? MAX(info->layers >> offset[3], 1) : info->layers;
+  uint32_t blockWidth, blockHeight, blockSize;
+  getBlockSize(info->format, &blockWidth, &blockHeight, &blockSize);
   lovrCheck(extent[0] > 0 && extent[1] > 0 && extent[2] > 0, "Texture copy size can't be zero");
-  lovrCheck(offset[0] < maxWidth && extent[0] <= maxWidth - offset[0], "Texture x range [%d,%d] exceeds width (%d)", offset[0], offset[0] + extent[0], maxWidth);
-  lovrCheck(offset[1] < maxHeight && extent[1] <= maxHeight - offset[1], "Texture y range [%d,%d] exceeds height (%d)", offset[1], offset[1] + extent[1], maxHeight);
-  lovrCheck(offset[2] < maxLayers && extent[2] <= maxLayers - offset[2], "Texture layer range [%d,%d] exceeds layer count (%d)", offset[2], offset[2] + extent[2], maxLayers);
+  lovrCheck(offset[0] % blockWidth == 0, "Texture x offset must be a multiple of %d", blockWidth);
+  lovrCheck(offset[1] % blockHeight == 0, "Texture y offset must be a multiple of %d", blockHeight);
+  lovrCheck(offset[0] < width && extent[0] <= width - offset[0], "Texture x range [%d,%d) exceeds width (%d)", offset[0], offset[0] + extent[0], width);
+  lovrCheck(offset[1] < height && extent[1] <= height - offset[1], "Texture y range [%d,%d) exceeds height (%d)", offset[1], offset[1] + extent[1], height);
+  lovrCheck(offset[2] < depth && extent[2] <= depth - offset[2], "Texture layer range [%d,%d) exceeds layer count (%d)", offset[2], offset[2] + extent[2], depth);
+  lovrCheck((offset[0] + extent[0]) % blockWidth == 0 || offset[0] + extent[0] == width, "Texture copy width must be a multiple of %d", blockWidth);
+  lovrCheck((offset[1] + extent[1]) % blockHeight == 0 || offset[1] + extent[1] == height, "Texture copy height must be a multiple of %d", blockHeight);
   lovrCheck(offset[3] < info->mipmaps, "Texture mipmap %d exceeds its mipmap count (%d)", offset[3] + 1, info->mipmaps);
   return true;
 }
@@ -9889,20 +10401,9 @@ static void trackTexture(Pass* pass, Texture* texture, gpu_phase phase, gpu_cach
 }
 
 static void trackMaterial(Pass* pass, Material* material) {
-  if (!material->hasWritableTexture) {
-    return;
+  for (uint32_t i = 0; i < MAX_MATERIAL_TEXTURES; i++) {
+    trackTexture(pass, material->textures[i], GPU_PHASE_SHADER_VERTEX | GPU_PHASE_SHADER_FRAGMENT, GPU_CACHE_TEXTURE);
   }
-
-  gpu_phase phase = GPU_PHASE_SHADER_VERTEX | GPU_PHASE_SHADER_FRAGMENT;
-  gpu_cache cache = GPU_CACHE_TEXTURE;
-
-  trackTexture(pass, material->info.texture, phase, cache);
-  trackTexture(pass, material->info.glowTexture, phase, cache);
-  trackTexture(pass, material->info.metalnessTexture, phase, cache);
-  trackTexture(pass, material->info.roughnessTexture, phase, cache);
-  trackTexture(pass, material->info.clearcoatTexture, phase, cache);
-  trackTexture(pass, material->info.occlusionTexture, phase, cache);
-  trackTexture(pass, material->info.normalTexture, phase, cache);
 }
 
 static void trackRaytracer(Pass* pass, Raytracer* raytracer, gpu_phase phase, gpu_cache cache) {
@@ -9962,13 +10463,13 @@ static bool syncResource(Access* access, gpu_barrier* barrier) {
   if (writeAfterRead) {
     barrier->prev |= sync->readPhase;
     barrier->next |= access->phase;
-    sync->readPhase = 0;
-    sync->pendingReads = 0;
   }
 
   if (write) {
     sync->writePhase = access->phase;
     sync->pendingWrite = write;
+    sync->readPhase = 0;
+    sync->pendingReads = 0;
   }
 
   return write;
@@ -10020,7 +10521,7 @@ static bool checkShaderFeatures(uint32_t* features, uint32_t count) {
       case 2: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "geometry shading");
       case 3: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "tessellation shading");
       case 5: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "linkage");
-      case 9: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "half floats");
+      case 9: lovrCheck(state.features.float16, "GPU does not support shader feature #%d: %s", features[i], "16 bit floats"); break;
       case 10: lovrCheck(state.features.float64, "GPU does not support shader feature #%d: %s", features[i], "64 bit floats"); break;
       case 11: lovrCheck(state.features.int64, "GPU does not support shader feature #%d: %s", features[i], "64 bit integers"); break;
       case 12: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "64 bit atomics");
@@ -10035,7 +10536,7 @@ static bool checkShaderFeatures(uint32_t* features, uint32_t count) {
       case 35: break; // SampleRateShading
       case 36: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "rectangle textures");
       case 37: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "rectangle textures");
-      case 39: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "8 bit integers");
+      case 39: lovrCheck(state.features.int8, "GPU does not support shader feature #%d: %s", features[i], "8 bit integers"); break;
       case 40: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "input attachments");
       case 41: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "sparse residency");
       case 42: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "min LOD");
@@ -10064,9 +10565,14 @@ static bool checkShaderFeatures(uint32_t* features, uint32_t count) {
       case 68: lovrCheck(state.features.subgroupQuad, "GPU does not support shader feature #%d: %s", features[i], "subgroup quad functions"); break;
       case 69: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "layered rendering");
       case 70: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "multiviewport");
-      case 4427: break; // ShaderDrawParameters
+      case 4427: lovrCheck(state.features.shaderDrawParameters, "GPU does not support shader features #%d: %s", features[i], "shader draw parameters"); break;
+      case 4433: lovrCheck(state.features.float16 || state.features.int16, "GPU does not support shader feature #%d: %s", features[i], "16 bit storage buffers"); break;
+      case 4434: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "16 bit uniform/storage buffers");
+      case 4436: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "16 bit shader inputs/outputs");
       case 4437: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "multigpu");
       case 4439: lovrCheck(state.limits.renderSize[2] > 1, "GPU does not support shader feature #%d: %s", features[i], "multiview"); break;
+      case 4448: lovrCheck(state.features.int8, "GPU does not support shader feature #%d: %s", features[i], "8 bit storage buffers"); break;
+      case 4449: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "8 bit uniform/storage buffers");
       case 4472: lovrCheck(state.features.rayQuery, "GPU does not support shader feature #%d: %s", features[i], "raytracing"); break;
       case 5301: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "non-uniform indexing");
       case 5306: return lovrSetError("Shader uses unsupported feature #%d: %s", features[i], "non-uniform indexing");

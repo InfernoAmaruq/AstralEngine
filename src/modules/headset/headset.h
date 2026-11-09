@@ -22,12 +22,15 @@ typedef enum {
 } ControllerSkeletonMode;
 
 typedef struct {
-  float supersample;
   bool debug;
   bool seated;
   bool mask;
   bool stencil;
   bool antialias;
+  bool hdr;
+  float supersample;
+  bool dynamicResolution;
+  bool compressedFoveation;
   bool submitDepth;
   bool overlay;
   uint32_t overlayOrder;
@@ -37,27 +40,29 @@ typedef struct {
 } HeadsetConfig;
 
 typedef struct {
-  bool overlay;
   bool battery;
-  bool proximity;
-  bool passthrough;
-  bool refreshRate;
-  bool depthSubmission;
-  bool eyeTracking;
-  bool handTracking;
-  bool handTrackingElbow;
   bool bodyTracking;
-  bool keyboardTracking;
-  bool viveTrackers;
-  bool handModel;
+  bool cubeBackground;
   bool controllerModel;
   bool controllerSkeleton;
-  bool cubeBackground;
+  bool depthSubmission;
   bool equirectBackground;
+  bool eyeTracking;
+  bool foveation;
+  bool foveationEyeTracked;
+  bool handModel;
+  bool handTracking;
+  bool handTrackingElbow;
+  bool keyboardTracking;
   bool layerColor;
   bool layerCurve;
   bool layerDepthTest;
   bool layerFilter;
+  bool overlay;
+  bool passthrough;
+  bool proximity;
+  bool refreshRate;
+  bool viveTrackers;
 } HeadsetFeatures;
 
 typedef enum {
@@ -126,7 +131,7 @@ typedef enum {
   BUTTON_DPAD_DOWN,
   BUTTON_DPAD_LEFT,
   BUTTON_DPAD_RIGHT,
-  BUTTON_BUMPER,
+  BUTTON_SHOULDER,
   BUTTON_NIB,
   MAX_BUTTONS
 } DeviceButton;
@@ -140,35 +145,6 @@ typedef enum {
   AXIS_NIB,
   MAX_AXES
 } DeviceAxis;
-
-typedef enum {
-  JOINT_PALM,
-  JOINT_WRIST,
-  JOINT_THUMB_METACARPAL,
-  JOINT_THUMB_PROXIMAL,
-  JOINT_THUMB_DISTAL,
-  JOINT_THUMB_TIP,
-  JOINT_INDEX_METACARPAL,
-  JOINT_INDEX_PROXIMAL,
-  JOINT_INDEX_INTERMEDIATE,
-  JOINT_INDEX_DISTAL,
-  JOINT_INDEX_TIP,
-  JOINT_MIDDLE_METACARPAL,
-  JOINT_MIDDLE_PROXIMAL,
-  JOINT_MIDDLE_INTERMEDIATE,
-  JOINT_MIDDLE_DISTAL,
-  JOINT_MIDDLE_TIP,
-  JOINT_RING_METACARPAL,
-  JOINT_RING_PROXIMAL,
-  JOINT_RING_INTERMEDIATE,
-  JOINT_RING_DISTAL,
-  JOINT_RING_TIP,
-  JOINT_PINKY_METACARPAL,
-  JOINT_PINKY_PROXIMAL,
-  JOINT_PINKY_INTERMEDIATE,
-  JOINT_PINKY_DISTAL,
-  JOINT_PINKY_TIP
-} HandJoint;
 
 typedef enum {
   SOURCE_UNKNOWN,
@@ -187,7 +163,7 @@ bool lovrHeadsetIsSeated(void);
 bool lovrHeadsetStart(void);
 void lovrHeadsetStop(void);
 bool lovrHeadsetIsActive(void);
-bool lovrHeadsetIsVisible(void);
+bool lovrHeadsetIsVisible(bool* main);
 bool lovrHeadsetIsFocused(void);
 bool lovrHeadsetIsMounted(void);
 bool lovrHeadsetPollEvents(void);
@@ -196,8 +172,10 @@ void lovrHeadsetGetDisplayDimensions(uint32_t* width, uint32_t* height);
 float* lovrHeadsetGetRefreshRates(uint32_t* count);
 float lovrHeadsetGetRefreshRate(void);
 bool lovrHeadsetSetRefreshRate(float refreshRate);
-void lovrHeadsetGetFoveation(FoveationLevel* level, bool* dynamic);
-bool lovrHeadsetSetFoveation(FoveationLevel level, bool dynamic);
+void lovrHeadsetGetFoveation(FoveationLevel* level, bool* dynamic, bool* eyeTracked);
+bool lovrHeadsetSetFoveation(FoveationLevel level, bool dynamic, bool eyeTracked);
+const float* lovrHeadsetGetFoveationOffsets(void);
+bool lovrHeadsetIsHDR(void);
 bool lovrHeadsetIsPassthroughSupported(PassthroughMode mode);
 PassthroughMode lovrHeadsetGetPassthrough(void);
 bool lovrHeadsetSetPassthrough(PassthroughMode mode);

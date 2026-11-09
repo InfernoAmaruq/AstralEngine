@@ -37,6 +37,7 @@ typedef struct {
   void (*enter)(void* userdata, World* world, Collider* a, Collider* b, Contact* contact);
   void (*exit)(void* userdata, World* world, Collider* a, Collider* b);
   void (*contact)(void* userdata, World* world, Collider* a, Collider* b, Contact* contact);
+  void (*sleep)(void* userdata, World* world, Collider* a, bool asleep);
   void* userdata;
 } WorldCallbacks;
 
@@ -44,6 +45,10 @@ typedef struct {
   uint32_t maxColliders;
   bool threadSafe;
   bool allowSleep;
+  float timeBeforeSleep;
+  float sleepVelocityThreshold;
+  float linearDamping;
+  float angularDamping;
   float stabilization;
   float maxOverlap;
   float restitutionThreshold;
@@ -60,7 +65,7 @@ typedef struct {
   uint32_t triangle;
   float position[3];
   float normal[3];
-  float fraction;
+  float depth;
 } CastResult;
 
 typedef CastResult OverlapResult;
@@ -77,6 +82,7 @@ void lovrWorldSetUserData(World* world, uintptr_t ud);
 uintptr_t lovrWorldGetUserData(World* world);
 char** lovrWorldGetTags(World* world, uint32_t* count);
 uint32_t lovrWorldGetTagMask(World* world, const char* string, size_t length);
+bool lovrWorldIsTagStatic(World* world, const char* tag, bool* isStatic);
 uint32_t lovrWorldGetColliderCount(World* world);
 uint32_t lovrWorldGetJointCount(World* world);
 Collider* lovrWorldGetColliders(World* world, Collider* collider);
@@ -249,12 +255,12 @@ bool lovrConvexShapeGetPoint(ConvexShape* shape, uint32_t index, float point[3])
 uint32_t lovrConvexShapeGetFaceCount(ConvexShape* shape);
 uint32_t lovrConvexShapeGetFace(ConvexShape* shape, uint32_t index, uint32_t* pointIndices, uint32_t capacity);
 void lovrConvexShapeGetScale(ConvexShape* shape, float* scale);
-void lovrConvexShapeSetScale(ConvexShape* shape, float* scale);
+bool lovrConvexShapeSetScale(ConvexShape* shape, float* scale);
 
 MeshShape* lovrMeshShapeCreate(uint32_t vertexCount, float vertices[], uint32_t indexCount, uint32_t indices[], float* scale);
 MeshShape* lovrMeshShapeClone(MeshShape* parent, float* scale);
 void lovrMeshShapeGetScale(MeshShape* shape, float* scale);
-void lovrMeshShapeSetScale(MeshShape* shape, float* scale);
+bool lovrMeshShapeSetScale(MeshShape* shape, float* scale);
 
 TerrainShape* lovrTerrainShapeCreate(float* vertices, uint32_t n, float scaleXZ, float scaleY);
 

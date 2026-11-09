@@ -64,9 +64,17 @@ void gpu_buffer_flush(gpu_buffer* buffer, uint32_t offset, uint32_t extent);
 // Tree
 
 typedef enum {
+  GPU_TYPE_I8,
+  GPU_TYPE_I8x2,
   GPU_TYPE_I8x4,
+  GPU_TYPE_U8,
+  GPU_TYPE_U8x2,
   GPU_TYPE_U8x4,
+  GPU_TYPE_SN8,
+  GPU_TYPE_SN8x2,
   GPU_TYPE_SN8x4,
+  GPU_TYPE_UN8,
+  GPU_TYPE_UN8x2,
   GPU_TYPE_UN8x4,
   GPU_TYPE_SN10x3,
   GPU_TYPE_UN10x3,
@@ -76,8 +84,10 @@ typedef enum {
   GPU_TYPE_U16,
   GPU_TYPE_U16x2,
   GPU_TYPE_U16x4,
+  GPU_TYPE_SN16,
   GPU_TYPE_SN16x2,
   GPU_TYPE_SN16x4,
+  GPU_TYPE_UN16,
   GPU_TYPE_UN16x2,
   GPU_TYPE_UN16x4,
   GPU_TYPE_I32,
@@ -88,6 +98,7 @@ typedef enum {
   GPU_TYPE_U32x2,
   GPU_TYPE_U32x3,
   GPU_TYPE_U32x4,
+  GPU_TYPE_F16,
   GPU_TYPE_F16x2,
   GPU_TYPE_F16x4,
   GPU_TYPE_F32,
@@ -268,6 +279,7 @@ typedef struct {
   uint32_t samples;
   uint32_t usage;
   bool srgb;
+  bool foveationOffset;
   uintptr_t handle;
   const char* label;
 } gpu_texture_info;
@@ -379,12 +391,22 @@ typedef enum {
   GPU_READ_WRITE
 } gpu_storage_access;
 
+typedef enum {
+  GPU_SAMPLE_FLOAT,
+  GPU_SAMPLE_INT,
+  GPU_SAMPLE_UINT
+} gpu_sample_type;
+
 typedef struct {
   uint32_t number;
   uint32_t arraySize;
-  gpu_slot_type type;
+  uint8_t type;
   uint8_t stages;
-  uint8_t access;
+  uint8_t storageAccess;
+  uint8_t storageFormat;
+  uint8_t textureType;
+  uint8_t sampleType;
+  bool multisampled;
 } gpu_slot;
 
 typedef struct {
@@ -669,6 +691,7 @@ typedef struct {
   gpu_save_op save, stencilSave;
   float clear;
   uint8_t stencilClear;
+  bool readonly;
 } gpu_depth_attachment;
 
 typedef struct {
@@ -739,7 +762,7 @@ typedef struct {
 gpu_stream* gpu_stream_begin(const char* label);
 bool gpu_stream_end(gpu_stream* stream);
 void gpu_render_begin(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writes* timestamps);
-void gpu_render_end(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writes* timestamps);
+void gpu_render_end(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writes* timestamps, int32_t* offsets, uint32_t offsetCount);
 void gpu_compute_begin(gpu_stream* stream, gpu_timestamp_writes* timestamps);
 void gpu_compute_end(gpu_stream* stream, gpu_timestamp_writes* timestamps);
 void gpu_set_viewport(gpu_stream* stream, float viewport[4], float depthRange[2]);
@@ -757,7 +780,7 @@ void gpu_compute(gpu_stream* stream, uint32_t x, uint32_t y, uint32_t z);
 void gpu_compute_indirect(gpu_stream* stream, gpu_buffer* buffer, uint32_t offset);
 void gpu_copy_buffers(gpu_stream* stream, gpu_buffer* src, gpu_buffer* dst, uint32_t srcOffset, uint32_t dstOffset, uint32_t extent);
 void gpu_copy_textures(gpu_stream* stream, gpu_texture* src, gpu_texture* dst, uint32_t srcOffset[4], uint32_t dstOffset[4], uint32_t extent[3]);
-void gpu_copy_buffer_texture(gpu_stream* stream, gpu_buffer* src, gpu_texture* dst, uint32_t srcOffset, uint32_t dstOffset[4], uint32_t extent[3]);
+void gpu_copy_buffer_texture(gpu_stream* stream, gpu_buffer* src, gpu_texture* dst, uint32_t srcOffset, uint32_t dstOffset[4], uint32_t extent[3], uint32_t texelsPerRow);
 void gpu_copy_texture_buffer(gpu_stream* stream, gpu_texture* src, gpu_buffer* dst, uint32_t srcOffset[4], uint32_t dstOffset, uint32_t extent[3]);
 void gpu_copy_tally_buffer(gpu_stream* stream, gpu_tally* src, gpu_buffer* dst, uint32_t srcIndex, uint32_t dstOffset, uint32_t count);
 void gpu_clear_buffer(gpu_stream* stream, gpu_buffer* buffer, uint32_t offset, uint32_t extent, uint32_t value);
@@ -774,12 +797,14 @@ void gpu_xr_release(gpu_stream* stream, gpu_texture* texture);
 // Entry
 
 typedef struct {
+  bool discrete;
   uint32_t deviceId;
   uint32_t vendorId;
   char deviceName[256];
   const char* renderer;
   uint32_t subgroupSize;
-  bool discrete;
+  double timestampOffset;
+  double timestampScale;
 } gpu_device_info;
 
 enum {
@@ -799,6 +824,7 @@ typedef struct {
   bool depthResolve;
   bool foveation;
   bool rayQuery;
+  bool shaderDrawParameters;
   bool indirectDrawFirstInstance;
   bool packedBuffers;
   bool shaderDebug;
@@ -811,8 +837,10 @@ typedef struct {
   bool subgroupQuad;
   bool float32AtomicAdd;
   bool float64;
+  bool float16;
   bool int64;
   bool int16;
+  bool int8;
 } gpu_features;
 
 typedef struct {
@@ -844,13 +872,14 @@ typedef struct {
   uint32_t pushConstantSize;
   uint32_t indirectDrawCount;
   uint32_t instances;
-  float timestampPeriod;
+  uint32_t foveationOffsetAlign[2];
   float anisotropy;
   float pointSize;
 } gpu_limits;
 
 typedef struct {
   bool debug;
+  bool lowPower;
   void* userdata;
   void (*fnLog)(void* userdata, const char* message);
   void* (*fnAlloc)(size_t size);

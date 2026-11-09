@@ -50,12 +50,10 @@ static struct {
   uint32_t height;
   bool keyDown[OS_KEY_COUNT];
   os_mouse_mode mouseMode;
-  float mouseX;
-  float mouseY;
-  int32_t grabX;
-  int32_t grabY;
-  xcb_cursor_t cursors[OS_CURSOR_COUNT];
-  os_cursor_icon currentCursor;
+  double mouseX;
+  double mouseY;
+  int16_t grabX;
+  int16_t grabY;
   bool visible;
   bool focused;
   bool shouldFullscreen;
@@ -70,9 +68,9 @@ void os_destroy(void) {
 #ifdef LOVR_USE_GLFW
   glfw_close();
 #else
-  free(state.wmDeleteWindow);
   free(state.wmState);
   free(state.wmStateFullscreen);
+  free(state.wmDeleteWindow);
   if (state.hiddenCursor) xcb_free_cursor(state.connection, state.hiddenCursor);
   xkb_compose_state_unref(state.compose);
   xkb_compose_table_unref(state.composeTable);
@@ -348,14 +346,18 @@ void os_poll_events(double timeout) {
         break;
 
       case XCB_MOTION_NOTIFY:
-        if (state.mouseMode == MOUSE_MODE_GRABBED) break;
-        if (state.mouseX == event.motion->event_x && state.mouseY == event.motion->event_y) break;
+        if (state.mouseMode == OS_MOUSE_RELATIVE) break;
 
-        state.mouseX = event.motion->event_x;
-        state.mouseY = event.motion->event_y;
+        double x = (double) event.motion->event_x;
+        double y = (double) event.motion->event_y;
 
-        if (state.onMouseMove) {
-          state.onMouseMove(state.mouseX, state.mouseY);
+        if (state.mouseX != x || state.mouseY != y) {
+          state.mouseX = x;
+          state.mouseY = y;
+
+          if (state.onMouseMove) {
+            state.onMouseMove(x, y);
+          }
         }
         break;
 
@@ -365,12 +367,8 @@ void os_poll_events(double timeout) {
 
           if (state.onMouseMove && (mask[0] & 0x3) == 0x3) {
             xcb_input_fp3232_t* values = xcb_input_raw_button_press_axisvalues(event.raw);
-
-            float mouseX = (float)values[0].integral + (float)values[0].frac / (1LL << 32);
-            float mouseY = (float)values[1].integral + (float)values[1].frac / (1LL << 32);
-
-            state.mouseX += mouseX;
-            state.mouseY += mouseY;
+            state.mouseX += values[0].integral + (double) values[0].frac / UINT32_MAX;
+            state.mouseY += values[1].integral + (double) values[1].frac / UINT32_MAX;
             state.onMouseMove(state.mouseX, state.mouseY);
           }
         }
@@ -382,8 +380,9 @@ void os_poll_events(double timeout) {
         if (state.onVisible) state.onVisible(state.visible);
         break;
 
+      // Used to set fullscreen at startup, it requires waiting until the window is visible
       case XCB_VISIBILITY_NOTIFY:
-        if(state.shouldFullscreen){
+        if (state.shouldFullscreen) {
           os_window_set_fullscreen(true);
           state.shouldFullscreen = false;
         }
@@ -459,6 +458,10 @@ void os_on_mouse_move(fn_mouse_move* callback) {
 
 void os_on_mousewheel_move(fn_mousewheel_move* callback) {
   state.onWheelMove = callback;
+}
+
+void os_on_file_drop(fn_file_drop* callback) {
+  //
 }
 
 bool os_window_open(const os_window_config* config) {
@@ -587,22 +590,6 @@ bool os_window_open(const os_window_config* config) {
   bool fullscreen = config->fullscreen || (config->width == 0 && config->height == 0);
   state.shouldFullscreen = fullscreen; // Need to wait for window to be visible before requesting fullscreen
 
-  // Cursors
-  const char* cursorNames[] = {
-    "arrow","text","crosshair","hand","sb_h_double_arrow","sb_v_double_arrow"
-  };
-
-  // what the fuck
-  // also remove xcursor shit from CMake if imma scrap it
-  Display* display = XOpenDisplay(NULL);
-
-  for (int i = 0; i < OS_CURSOR_COUNT; i++) {
-    state.cursors[i] = XcursorLibraryLoadCursor(
-      display,
-      cursorNames[i]
-    );
-  }
-
   XCloseDisplay(display);
     
   state.currentCursor = OS_ARROW_CURSOR;
@@ -717,14 +704,14 @@ void os_set_mouse_mode(os_mouse_mode mode) {
 
     uint32_t events = XCB_EVENT_MASK_BUTTON_RELEASE;
     xcb_grab_pointer(state.connection, 0, state.window, events, 1, 1, state.window, state.hiddenCursor, XCB_CURRENT_TIME);
-    state.grabX = state.mouseX;
-    state.grabY = state.mouseY;
+    state.grabX = (int16_t) state.mouseX;
+    state.grabY = (int16_t) state.mouseY;
   } else {
     xcb_change_window_attributes(state.connection, state.window, XCB_CW_CURSOR, &(uint32_t) { XCB_CURSOR_NONE });
     xcb_warp_pointer(state.connection, XCB_NONE, state.window, 0, 0, 0, 0, state.grabX, state.grabY);
     xcb_ungrab_pointer(state.connection, XCB_CURRENT_TIME);
-    state.mouseX = state.grabX;
-    state.mouseY = state.grabY;
+    state.mouseX = (double) state.grabX;
+    state.mouseY = (double) state.grabY;
   }
 }
 

@@ -10,19 +10,11 @@ struct Image;
 
 typedef struct {
   struct { float x, y, z; } position;
-#ifdef LOVR_WEBGPU
-  struct { float x, y, z; } normal;
-#else
   uint32_t normal;
-#endif
   struct { float u, v; } uv;
   struct { uint16_t u, v; } uv2;
   struct { uint8_t r, g, b, a; } color;
-#ifdef LOVR_WEBGPU
-  struct { float x, y, z, w; } tangent;
-#else
   uint32_t tangent;
-#endif
 } ModelVertex;
 
 typedef struct {
@@ -76,8 +68,7 @@ typedef struct {
 typedef struct {
   float color[4];
   float glow[4];
-  float uvShift[2];
-  float uvScale[2];
+  float quad[4];
   float sdfRange[2];
   float metalness;
   float roughness;
@@ -86,6 +77,7 @@ typedef struct {
   float occlusionStrength;
   float normalScale;
   float alphaCutoff;
+  bool doubleSided;
   uint32_t texture;
   uint32_t glowTexture;
   uint32_t metalnessTexture;
@@ -131,6 +123,11 @@ typedef struct {
   uint32_t jointCount;
 } ModelSkin;
 
+typedef enum {
+  ORIGIN_ROOT,
+  ORIGIN_PARENT
+} OriginType;
+
 typedef struct {
   const char* name;
   union {
@@ -141,6 +138,7 @@ typedef struct {
       float scale[3];
     };
   } transform;
+  float* globalTransform;
   uint32_t child;
   uint32_t sibling;
   uint32_t parent;
@@ -182,6 +180,7 @@ typedef struct ModelMetadata {
   float* keyframeData;
   float* inverseBindMatrices;
   uint32_t* joints;
+  float* globalTransforms;
   char* chars;
 
   uint32_t vertexCount;
@@ -220,6 +219,7 @@ void lovrModelDataDestroy(void* ref);
 void lovrModelDataAllocate(ModelData* model);
 bool lovrModelDataFinalize(ModelData* model);
 void lovrModelDataGetTriangles(ModelData* model, float** vertices, uint32_t** indices, uint32_t* vertexCount, uint32_t* indexCount);
+void lovrModelDataGetMeshTriangles(ModelData* model, uint32_t mesh, float* transform, float** vertices, uint32_t** indices, uint32_t* vertexCount, uint32_t* indexCount);
 
 void lovrModelMetadataGetBoundingBox(ModelMetadata* meta, float box[6]);
 void lovrModelMetadataGetMeshBoundingBox(ModelMetadata* meta, uint32_t index, float box[6]);

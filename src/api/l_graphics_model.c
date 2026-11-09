@@ -12,8 +12,8 @@ uint32_t luax_checkblendshape(lua_State* L, int index, Model* model) {
       size_t length;
       const char* name = lua_tolstring(L, index, &length);
       uint32_t hash = (uint32_t) hash64(name, length);
-      for (uint32_t i = 0; i < meta->animationCount; i++) {
-        if (meta->animationLookup[i] == hash) {
+      for (uint32_t i = 0; i < meta->blendShapeCount; i++) {
+        if (meta->blendShapeLookup[i] == hash) {
           return i;
         }
       }
@@ -253,10 +253,18 @@ static int l_lovrModelGetTexture(lua_State* L) {
 static int l_lovrModelGetMaterial(lua_State* L) {
   Model* model = luax_checktype(L, 1, Model);
   uint32_t index = luax_checkmaterialindex(L, 2, lovrModelGetMetadata(model));
-  Material* material = lovrModelGetMaterial(model, index);
-  luax_assert(L, material);
+  Material* material;
+  luax_assert(L, lovrModelGetMaterial(model, index, &material));
   luax_pushtype(L, Material, material);
   return 1;
+}
+
+static int l_lovrModelSetMaterial(lua_State* L) {
+  Model* model = luax_checktype(L, 1, Model);
+  uint32_t index = luax_checkmaterialindex(L, 2, lovrModelGetMetadata(model));
+  Material* material = luax_optmaterial(L, 3);
+  luax_assert(L, lovrModelSetMaterial(model, index, material));
+  return 0;
 }
 
 static int l_lovrModelBuildRaytracer(lua_State* L) {
@@ -282,7 +290,7 @@ int luax_modelmeshiterator(lua_State* L) {
 }
 
 int l_lovrModelMeshes(lua_State* L) {
-  Model* model = luax_checktype(L, 1, Model);
+  luax_checktype(L, 1, Model);
   lua_pushvalue(L, lua_upvalueindex(1));
   lua_pushvalue(L, 1);
   lua_pushnil(L);
@@ -410,6 +418,7 @@ const luaL_Reg lovrModel[] = {
   { "getMaterialCount", l_lovrModelMetaGetMaterialCount },
   { "getMaterialName", l_lovrModelMetaGetMaterialName },
   { "getMaterial", l_lovrModelGetMaterial },
+  { "setMaterial", l_lovrModelSetMaterial },
 
   { "buildRaytracer", l_lovrModelBuildRaytracer },
 

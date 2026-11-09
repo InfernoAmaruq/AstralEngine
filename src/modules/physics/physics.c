@@ -40,7 +40,9 @@ struct World {
   uint32_t staticTagMask;
   uint32_t tagLookup[MAX_TAGS];
   char* tags[MAX_TAGS];
+  JPH_TempAllocator* allocator;
   JPH_JobSystem* jobSystem;
+  atomic_uint jobCount;
   mtx_t lock;
   uintptr_t userdata;
 };
@@ -200,6 +202,7 @@ static void onAwake(void* arg, JPH_BodyID id, uint64_t userData) {
   Collider* collider = (Collider*) (uintptr_t) userData;
   collider->activeIndex = world->activeColliderCount++;
   world->activeColliders[collider->activeIndex] = collider;
+  if (world->callbacks.sleep) world->callbacks.sleep(world->callbacks.userdata, world, collider, false);
   mtx_unlock(&world->lock);
 }
 
@@ -214,6 +217,7 @@ static void onSleep(void* arg, JPH_BodyID id, uint64_t userData) {
   }
   world->activeColliderCount--;
   collider->activeIndex = ~0u;
+  if (world->callbacks.sleep) world->callbacks.sleep(world->callbacks.userdata, world, collider, true);
   mtx_unlock(&world->lock);
 }
 
@@ -235,8 +239,6 @@ static JPH_ValidateResult onContactValidate(void* userdata, const JPH_Body* body
 static void onContactPersisted(void* userdata, const JPH_Body* body1, const JPH_Body* body2, const JPH_ContactManifold* manifold, JPH_ContactSettings* settings) {
   World* world = userdata;
   if (!world->callbacks.contact) return;
-  JPH_BodyID id1 = JPH_Body_GetID(body1);
-  JPH_BodyID id2 = JPH_Body_GetID(body2);
   if (world->callbacks.contact) {
     Collider* a = (Collider*) (uintptr_t) JPH_Body_GetUserData((JPH_Body*) body1);
     Collider* b = (Collider*) (uintptr_t) JPH_Body_GetUserData((JPH_Body*) body2);
@@ -294,12 +296,11 @@ static void onContactRemoved(void* userdata, const JPH_SubShapeIDPair* pair) {
 }
 
 static void queueJob(void* context, JPH_JobFunction* function, void* arg) {
-  World* world = context;
-
 #ifdef LOVR_DISABLE_THREAD
   function(arg);
 #else
-  if (!job_start(function, arg)) {
+  World* world = context;
+  if (!job_start(function, arg, &world->jobCount)) {
     function(arg);
   }
 #endif
@@ -362,8 +363,8 @@ World* lovrWorldCreate(WorldInfo* info) {
   World* world = lovrCalloc(sizeof(World));
 
   world->ref = 1;
-  world->defaultLinearDamping = .05f;
-  world->defaultAngularDamping = .05f;
+  world->defaultLinearDamping = info->linearDamping;
+  world->defaultAngularDamping = info->angularDamping;
   world->defaultIsSleepingAllowed = info->allowSleep;
   mtx_init(&world->lock, mtx_plain);
 
@@ -409,6 +410,8 @@ World* lovrWorldCreate(WorldInfo* info) {
 
   world->system = JPH_PhysicsSystem_Create(&config);
 
+  world->allocator = JPH_TempAllocator_Create(8 * 1024 * 1024);
+
   world->jobSystem = JPH_JobSystemCallback_Create(&(JPH_JobSystemConfig) {
     .context = world,
     .queueJob = queueJob,
@@ -416,7 +419,7 @@ World* lovrWorldCreate(WorldInfo* info) {
 #ifdef LOVR_DISABLE_THREAD
     .maxConcurrency = 1,
 #else
-    .maxConcurrency = lovrThreadGetWorkerCount(),
+    .maxConcurrency = 1 + lovrThreadGetWorkerCount(),
 #endif
     .maxBarriers = 1
   });
@@ -424,6 +427,8 @@ World* lovrWorldCreate(WorldInfo* info) {
   JPH_PhysicsSettings settings;
   JPH_PhysicsSystem_GetPhysicsSettings(world->system, &settings);
   settings.allowSleeping = info->allowSleep;
+  settings.timeBeforeSleep = MAX(info->timeBeforeSleep, 0.f);
+  settings.pointVelocitySleepThreshold = MAX(info->sleepVelocityThreshold, 0.f);
   settings.baumgarte = CLAMP(info->stabilization, 0.f, 1.f);
   settings.penetrationSlop = MAX(info->maxOverlap, 0.f);
   settings.minVelocityForRestitution = MAX(info->restitutionThreshold, 0.f);
@@ -455,6 +460,10 @@ void lovrWorldDestruct(World* world) {
     return;
   }
 
+  while (atomic_load(&world->jobCount) > 0) {
+    job_spin();
+  }
+
   while (world->colliders) {
     Collider* collider = world->colliders;
     Collider* next = collider->next;
@@ -471,7 +480,9 @@ void lovrWorldDestruct(World* world) {
   }
   mtx_destroy(&world->lock);
 
+  JPH_JobSystem_Destroy(world->jobSystem);
   JPH_PhysicsSystem_Destroy(world->system);
+  JPH_TempAllocator_Destroy(world->allocator);
   world->system = NULL;
 }
 
@@ -480,6 +491,7 @@ bool lovrWorldIsDestroyed(World* world) {
 }
 
 char** lovrWorldGetTags(World* world, uint32_t* count) {
+  *count = world->tagCount;
   return world->tags;
 }
 
@@ -508,6 +520,13 @@ uint32_t lovrWorldGetTagMask(World* world, const char* string, size_t length) {
 
   // Always set the unused 32nd tag bit, so that zero can be used for error
   return (accept ? accept : ~ignore) | 0x80000000;
+}
+
+bool lovrWorldIsTagStatic(World* world, const char* tag, bool* isStatic) {
+  uint8_t index = findTag(world, tag, strlen(tag));
+  lovrCheck(index != 0xff, "Unknown tag '%s'", tag);
+  *isStatic = world->staticTagMask & (1 << index);
+  return true;
 }
 
 uint32_t lovrWorldGetColliderCount(World* world) {
@@ -549,7 +568,7 @@ void lovrWorldUpdate(World* world, float dt) {
     quat_fromJolt(collider->lastOrientation, &orientation);
   }
 
-  JPH_PhysicsSystem_Update(world->system, dt, 1, world->jobSystem);
+  JPH_PhysicsSystem_Update2(world->system, dt, 1, world->allocator, world->jobSystem);
 
   world->inverseDelta = 1.f / dt;
   world->interpolation = 0.f;
@@ -578,7 +597,7 @@ static float raycastCallback(void* arg, const JPH_RayCastResult* result) {
   JPH_Vec3 normal;
   JPH_Body_GetWorldSpaceSurfaceNormal(hit.collider->body, result->subShapeID2, vec3_toJolt(hit.position), &normal);
   vec3_fromJolt(hit.normal, &normal);
-  hit.fraction = result->fraction;
+  hit.depth = result->fraction;
   return ctx->callback(ctx->userdata, &hit);
 }
 
@@ -615,7 +634,7 @@ static float shapecastCallback(void* arg, const JPH_ShapeCastResult* result) {
   JPH_Vec3 normal;
   JPH_Body_GetWorldSpaceSurfaceNormal(hit.collider->body, result->subShapeID2, &result->contactPointOn2, &normal);
   vec3_fromJolt(hit.normal, &normal);
-  hit.fraction = result->fraction;
+  hit.depth = result->fraction;
   return ctx->callback(ctx->userdata, &hit);
 }
 
@@ -662,7 +681,8 @@ static float overlapCallback(void* arg, const JPH_CollideShapeResult* result) {
   hit.shape = subshapeToShape(hit.collider, result->subShapeID2, &hit.triangle);
   vec3_fromJolt(hit.position, &result->contactPointOn2);
   vec3_fromJolt(hit.normal, &result->penetrationAxis);
-  vec3_scale(vec3_normalize(hit.normal), result->penetrationDepth);
+  vec3_normalize(hit.normal);
+  hit.depth = result->penetrationDepth;
   return ctx->callback(ctx->userdata, &hit);
 }
 
@@ -766,7 +786,7 @@ bool lovrWorldEnableCollisionBetween(World* world, const char* tag1, const char*
 }
 
 bool lovrWorldIsCollisionEnabledBetween(World* world, const char* tag1, const char* tag2, bool* enabled) {
-  if (!tag1 || !tag2) return true;
+  if (!tag1 || !tag2) return *enabled = true, true;
   uint8_t i = findTag(world, tag1, strlen(tag1));
   uint8_t j = findTag(world, tag2, strlen(tag2));
   lovrCheck(i != 0xff, "Unknown tag '%s'", tag1);
@@ -781,13 +801,14 @@ void lovrWorldSetCallbacks(World* world, WorldCallbacks* callbacks) {
     world->listener = NULL;
   }
 
-  if (!callbacks || (!callbacks->filter && !callbacks->enter && !callbacks->exit && !callbacks->contact)) {
+  if (!callbacks->filter && !callbacks->enter && !callbacks->exit && !callbacks->contact) {
     JPH_PhysicsSystem_SetContactListener(world->system, NULL);
   } else {
-    world->callbacks = *callbacks;
     world->listener = JPH_ContactListener_Create(world);
     JPH_PhysicsSystem_SetContactListener(world->system, world->listener);
   }
+
+  world->callbacks = *callbacks;
 }
 
 // Collider
@@ -2323,13 +2344,13 @@ bool lovrCylinderShapeSetLength(CylinderShape* shape, float length) {
 }
 
 ConvexShape* lovrConvexShapeCreate(float points[], uint32_t count, float* scale) {
+  JPH_ConvexHullShapeSettings* settings = JPH_ConvexHullShapeSettings_Create((const JPH_Vec3*) points, count, .05f);
+  JPH_Shape* hull = (JPH_Shape*) JPH_ConvexHullShapeSettings_CreateShape(settings);
+  JPH_ShapeSettings_Destroy((JPH_ShapeSettings*) settings);
+  lovrCheck(hull, "Invalid convex hull!");
   ConvexShape* shape = lovrCalloc(sizeof(ConvexShape));
   shape->ref = 1;
   shape->type = SHAPE_CONVEX;
-  JPH_ConvexHullShapeSettings* settings = JPH_ConvexHullShapeSettings_Create((const JPH_Vec3*) points, count, .05f);
-  JPH_Shape* hull = (JPH_Shape*) JPH_ConvexHullShapeSettings_CreateShape(settings);
-  lovrCheck(hull, "Invalid convex hull!");
-  JPH_ShapeSettings_Destroy((JPH_ShapeSettings*) settings);
   shape->handle = (JPH_Shape*) JPH_ScaledShape_Create(hull, vec3_toJolt(scale));
   JPH_Shape_SetUserData(shape->handle, (uint64_t) (uintptr_t) shape);
   quat_identity(shape->rotation);
@@ -2391,10 +2412,14 @@ void lovrConvexShapeGetScale(ConvexShape* shape, float* scale) {
   vec3_fromJolt(scale, &v);
 }
 
+bool lovrConvexShapeSetScale(ConvexShape* convex, float* scale){
+  const JPH_Shape* hull = JPH_DecoratedShape_GetInnerShape((const JPH_DecoratedShape*) convex->handle);
+  JPH_Shape* scaledHull = (JPH_Shape*) JPH_ScaledShape_Create(hull, vec3_toJolt(scale));
+  return lovrShapeReplace(convex, scaledHull);
+}
+
 MeshShape* lovrMeshShapeCreate(uint32_t vertexCount, float* vertices, uint32_t indexCount, uint32_t* indices, float* scale) {
-  MeshShape* shape = lovrCalloc(sizeof(MeshShape));
-  shape->ref = 1;
-  shape->type = SHAPE_MESH;
+  lovrCheck(vertexCount > 0 && indexCount > 0, "MeshShape requires a non-empty model");
 
   uint32_t triangleCount = indexCount / 3;
   JPH_IndexedTriangle* triangles = lovrMalloc(triangleCount * sizeof(JPH_IndexedTriangle));
@@ -2406,14 +2431,16 @@ MeshShape* lovrMeshShapeCreate(uint32_t vertexCount, float* vertices, uint32_t i
     triangles[i].userData = i;
   }
 
-  lovrCheck(vertexCount > 0 && indexCount > 0, "MeshShape requires a non-empty model");
-
   JPH_MeshShapeSettings* settings = JPH_MeshShapeSettings_Create2((const JPH_Vec3*) vertices, vertexCount, triangles, triangleCount);
   JPH_MeshShapeSettings_SetPerTriangleUserData(settings, true);
   JPH_Shape* mesh = (JPH_Shape*) JPH_MeshShapeSettings_CreateShape(settings);
-  lovrCheck(mesh, "Invalid mesh data!");
   JPH_ShapeSettings_Destroy((JPH_ShapeSettings*) settings);
   lovrFree(triangles);
+  lovrCheck(mesh, "Invalid mesh data!");
+
+  MeshShape* shape = lovrCalloc(sizeof(MeshShape));
+  shape->ref = 1;
+  shape->type = SHAPE_MESH;
 
   // We wrap MeshShapes in ScaledShapes so that clones can have unique userdata
   shape->handle = (JPH_Shape*) JPH_ScaledShape_Create(mesh, vec3_toJolt(scale));
@@ -2441,35 +2468,27 @@ void lovrMeshShapeGetScale(MeshShape* shape, float* scale) {
   vec3_fromJolt(scale, &v);
 }
 
-void lovrMeshShapeSetScale(MeshShape* shape, float* scale){
+bool lovrMeshShapeSetScale(MeshShape* shape, float* scale){
   const JPH_Shape* mesh = JPH_DecoratedShape_GetInnerShape((const JPH_DecoratedShape*) shape->handle);
   JPH_Shape* scaledMesh = (JPH_Shape*) JPH_ScaledShape_Create(mesh, vec3_toJolt(scale));
-  lovrShapeReplace(shape, scaledMesh);
+  return lovrShapeReplace(shape, scaledMesh);
 }
 
 TerrainShape* lovrTerrainShapeCreate(float* vertices, uint32_t n, float scaleXZ, float scaleY) {
+  const JPH_Vec3 offset = { -.5f * scaleXZ, 0.f, -.5f * scaleXZ };
+  const JPH_Vec3 scale = { scaleXZ / (n - 1), scaleY, scaleXZ / (n - 1) };
+
+  JPH_HeightFieldShapeSettings* settings = JPH_HeightFieldShapeSettings_Create(vertices, &offset, &scale, n, NULL);
+  JPH_Shape* handle = (JPH_Shape*) JPH_HeightFieldShapeSettings_CreateShape(settings);
+  JPH_ShapeSettings_Destroy((JPH_ShapeSettings*) settings);
+  lovrCheck(handle, "Invalid terrain data!");
+
   TerrainShape* shape = lovrCalloc(sizeof(TerrainShape));
   shape->ref = 1;
   shape->type = SHAPE_TERRAIN;
+  shape->handle = handle;
+  JPH_Shape_SetUserData(handle, (uint64_t) (uintptr_t) shape);
   quat_identity(shape->rotation);
-
-  const JPH_Vec3 offset = {
-    .x = -.5f * scaleXZ,
-    .y = 0.f,
-    .z = -.5f * scaleXZ
-  };
-
-  const JPH_Vec3 scale = {
-    .x = scaleXZ / (n - 1),
-    .y = scaleY,
-    .z = scaleXZ / (n - 1)
-  };
-
-  JPH_HeightFieldShapeSettings* shape_settings = JPH_HeightFieldShapeSettings_Create(vertices, &offset, &scale, n, NULL);
-  shape->handle = (JPH_Shape*) JPH_HeightFieldShapeSettings_CreateShape(shape_settings);
-  lovrCheck(shape->handle, "Invalid terrain data!");
-  JPH_Shape_SetUserData(shape->handle, (uint64_t) (uintptr_t) shape);
-  JPH_ShapeSettings_Destroy((JPH_ShapeSettings*) shape_settings);
   return shape;
 }
 
@@ -2623,9 +2642,8 @@ void lovrJointSetEnabled(Joint* joint, bool enable) {
 
 float lovrJointGetForce(Joint* joint) {
   JPH_TwoBodyConstraint* constraint = (JPH_TwoBodyConstraint*) joint->constraint;
-  Collider* a = (Collider*) (uintptr_t) JPH_Body_GetUserData(JPH_TwoBodyConstraint_GetBody1(constraint));
-  Collider* b = (Collider*) (uintptr_t) JPH_Body_GetUserData(JPH_TwoBodyConstraint_GetBody2(constraint));
-  World* world = b->world;
+  Collider* collider = (Collider*) (uintptr_t) JPH_Body_GetUserData(JPH_TwoBodyConstraint_GetBody2(constraint));
+  World* world = collider->world;
 
   JPH_Vec3 v;
   float force[3];
@@ -2653,9 +2671,8 @@ float lovrJointGetForce(Joint* joint) {
 
 float lovrJointGetTorque(Joint* joint) {
   JPH_TwoBodyConstraint* constraint = (JPH_TwoBodyConstraint*) joint->constraint;
-  Collider* a = (Collider*) (uintptr_t) JPH_Body_GetUserData(JPH_TwoBodyConstraint_GetBody1(constraint));
-  Collider* b = (Collider*) (uintptr_t) JPH_Body_GetUserData(JPH_TwoBodyConstraint_GetBody2(constraint));
-  World* world = b->world;
+  Collider* collider = (Collider*) (uintptr_t) JPH_Body_GetUserData(JPH_TwoBodyConstraint_GetBody2(constraint));
+  World* world = collider->world;
 
   JPH_Vec3 v;
   float torque[3];

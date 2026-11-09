@@ -2,7 +2,6 @@
 #include "task/task.h"
 #include "core/job.h"
 #include "util.h"
-#include <stdlib.h>
 #include <string.h>
 
 static void* TASK_OK;
@@ -24,7 +23,7 @@ static void luax_unpintask(lua_State* L, Task* task) {
   lua_pop(L, 1);
 }
 
-int luax_yieldpoll(lua_State* L, fn_task* poll, fn_task* block, fn_continuation* continuation, void* context) {
+int luax_yieldpoll(lua_State* L, fn_poll* poll, fn_task* block, fn_continuation* continuation, void* context) {
   Task* task = luax_getthreaddata(L);
 
   if (!task || !task->canYield) {
@@ -76,7 +75,7 @@ int luax_yieldjob(lua_State* L, fn_task* fn, fn_continuation* continuation, void
       atomic_store(&task->deps, count);
 
       for (uint32_t i = 0; i < count; i++) {
-        if (!job_start(runJob, task)) {
+        if (!job_start(runJob, task, NULL)) {
           runJob(task);
         }
       }
@@ -105,7 +104,7 @@ int luax_yieldjob(lua_State* L, fn_task* fn, fn_continuation* continuation, void
   task->waiting = WAIT_JOB;
 
   for (uint32_t i = 0; i < count; i++) {
-    if (!job_start(runJob, task)) {
+    if (!job_start(runJob, task, NULL)) {
       runJob(task);
     }
   }
@@ -178,13 +177,19 @@ static int luax_runtask(Task* task, int n) {
 
   int status = luax_resume(T, n);
 
-  // Handle error/completion
-  if (status != LUA_YIELD) {
-    if (status != 0) {
-      task->error = lovrStrdup(lua_tostring(T, -1));
-    }
-
+  if (status == 0) {
     lovrTaskFinish(task);
+    luax_setthreaddata(T, &TASK_OK);
+  } else if (status != LUA_YIELD) {
+    lovrTaskFinish(task);
+    luax_setthreaddata(T, &TASK_ERR);
+    task->error = lovrStrdup(lua_tostring(T, -1));
+  } else if (!task->waiting) {
+    luax_setthreaddata(T, NULL);
+  }
+
+  if (!task->waiting) {
+    lovrTaskDestroy(task);
   }
 
   return status;
@@ -222,6 +227,12 @@ static int l_lovrTaskResume(lua_State* L) {
   void* data = luax_getthreaddata(T);
   Task* task = data;
 
+  if (T == L) {
+    lua_pushnil(L);
+    lua_pushliteral(L, "can't resume running coroutine");
+    return 2;
+  }
+
   if (!data) {
     task = lovrTaskCreate(T);
     luax_setthreaddata(T, task);
@@ -251,10 +262,7 @@ static int l_lovrTaskResume(lua_State* L) {
     return 1;
   }
 
-  lovrTaskDestroy(task);
-
   if (status == 0) {
-    luax_setthreaddata(T, &TASK_OK);
     lua_pushboolean(L, true);
     int n = lua_gettop(T);
     luax_check(L, lua_checkstack(T, n), "stack overflow");
@@ -275,7 +283,6 @@ static int l_lovrTaskResume(lua_State* L) {
     lua_xmove(T, L, n);
     return n + 1;
   } else {
-    luax_setthreaddata(T, &TASK_ERR);
     lua_pushboolean(L, false);
     lua_pushvalue(T, -1);
     lua_xmove(T, L, 1);
@@ -322,7 +329,7 @@ static int luax_waittask(lua_State* L, lua_State* T) {
       job_spin();
     }
   } else if (task->waiting == WAIT_POLL) {
-    if (!task->block(&task->context)) {
+    if (!task->fn(&task->context)) {
       task->error = lovrStrdup(lovrGetError());
     }
   } else {
@@ -425,10 +432,14 @@ static int l_lovrTaskGetStatus(lua_State* L) {
     lua_pushliteral(L, "running");
   } else if (!data) {
     lua_pushnil(L);
-  } else if (data == &TASK_OK || task->complete) {
-    lua_pushliteral(L, "complete");
-  } else if (data == &TASK_ERR || task->error) {
+  } else if (data == &TASK_ERR) {
     lua_pushliteral(L, "failed");
+  } else if (data == &TASK_OK) {
+    lua_pushliteral(L, "complete");
+  } else if (task->error) {
+    lua_pushliteral(L, "failed");
+  } else if (task->complete) {
+    lua_pushliteral(L, "complete");
   } else if (task->waiting && atomic_load(&task->deps) > 0) {
     lua_pushliteral(L, "waiting");
   } else {

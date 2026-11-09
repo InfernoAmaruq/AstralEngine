@@ -1,4 +1,5 @@
 #include "api.h"
+#include "data/data.h"
 #include "data/blob.h"
 #include "data/modelData.h"
 #include "data/rasterizer.h"
@@ -16,6 +17,13 @@ StringEntry lovrAnimationProperty[] = {
   { 0 }
 };
 
+StringEntry lovrCompressionMethod[] = {
+  [COMPRESSION_DEFLATE] = ENTRY("deflate"),
+  [COMPRESSION_ZLIB] = ENTRY("zlib"),
+  [COMPRESSION_GZIP] = ENTRY("gzip"),
+  { 0 }
+};
+
 StringEntry lovrModelDrawMode[] = {
   [DRAW_POINT_LIST] = ENTRY("points"),
   [DRAW_LINE_LIST] = ENTRY("lines"),
@@ -24,6 +32,12 @@ StringEntry lovrModelDrawMode[] = {
   [DRAW_TRIANGLE_LIST] = ENTRY("triangles"),
   [DRAW_TRIANGLE_STRIP] = ENTRY("strip"),
   [DRAW_TRIANGLE_FAN] = ENTRY("fan"),
+  { 0 }
+};
+
+StringEntry lovrOriginType[] = {
+  [ORIGIN_ROOT] = ENTRY("root"),
+  [ORIGIN_PARENT] = ENTRY("parent"),
   { 0 }
 };
 
@@ -48,6 +62,60 @@ Image* luax_checkimage(lua_State* L, int index) {
   }
 
   return image;
+}
+
+static int l_lovrDataCompress(lua_State* L) {
+  size_t size;
+  Blob* blob = luax_totype(L, 1, Blob);
+  const void* data;
+  if (blob) {
+    data = blob->data;
+    size = blob->size;
+  } else {
+    data = luaL_checklstring(L, 1, &size);
+  }
+  CompressionMethod method = luax_checkenum(L, 2, CompressionMethod, "deflate");
+  uint32_t level = luax_optu32(L, 3, ~0u);
+  size_t outputSize;
+  void* output = lovrDataCompress(data, size, method, level, &outputSize);
+  luax_assert(L, output);
+  if (blob) {
+    Blob* outputBlob = lovrBlobCreate(output, outputSize, NULL);
+    luax_pushtype(L, Blob, outputBlob);
+    lovrRelease(outputBlob, lovrBlobDestroy);
+    return 1;
+  } else {
+    lua_pushlstring(L, output, outputSize);
+    lovrFree(output);
+    return 1;
+  }
+}
+
+static int l_lovrDataDecompress(lua_State* L) {
+  size_t size;
+  Blob* blob = luax_totype(L, 1, Blob);
+  const void* data;
+  if (blob) {
+    data = blob->data;
+    size = blob->size;
+  } else {
+    data = luaL_checklstring(L, 1, &size);
+  }
+  bool autodetect = lua_isnoneornil(L, 2);
+  CompressionMethod method = luax_checkenum(L, 2, CompressionMethod, "deflate");
+  size_t outputSize;
+  void* output = lovrDataDecompress(data, size, method, autodetect, &outputSize);
+  luax_assert(L, output);
+  if (blob) {
+    Blob* outputBlob = lovrBlobCreate(output, outputSize, NULL);
+    luax_pushtype(L, Blob, outputBlob);
+    lovrRelease(outputBlob, lovrBlobDestroy);
+    return 1;
+  } else {
+    lua_pushlstring(L, output, outputSize);
+    lovrFree(output);
+    return 1;
+  }
 }
 
 static int l_lovrDataNewAudioStream(lua_State* L) {
@@ -101,9 +169,9 @@ static int l_lovrDataNewBlob(lua_State* L) {
 static int l_lovrDataNewBlobView(lua_State* L) {
   Blob* parent = luax_checktype(L, 1, Blob);
   int ioffset = luaL_checknumber(L, 2);
-  luax_check(L, ioffset >= 0, "BlobView offset must be non-negative");
-  luax_check(L, ioffset < parent->size, "BlobView offset must be less than parent size");
   size_t offset = (size_t) ioffset;
+  luax_check(L, ioffset >= 0, "BlobView offset must be non-negative");
+  luax_check(L, offset < parent->size, "BlobView offset must be less than parent size");
   size_t size = 0;
   if (lua_isnoneornil(L, 3)) {
     size = parent->size - offset;
@@ -237,7 +305,7 @@ static int l_lovrDataNewSound(lua_State* L) {
   if (type == LUA_TNUMBER) {
     uint32_t frames = luax_checku32(L, 1);
     SampleFormat format = luax_checkenum(L, 2, SampleFormat, "f32");
-    uint32_t channels = lua_type(L, 3) == LUA_TNUMBER ? luax_checku32(L, 3) : (1 << luax_checkenum(L, 3, ChannelLayout, NULL));
+    uint32_t channels = lua_type(L, 3) == LUA_TNUMBER ? luax_checku32(L, 3) : (1u << luax_checkenum(L, 3, ChannelLayout, NULL));
     uint32_t sampleRate = luax_optu32(L, 4, 48000);
     Blob* blob = luax_totype(L, 5, Blob);
     Sound* sound = lovrSoundCreate(frames, format, channels, sampleRate);
@@ -271,6 +339,8 @@ static int l_lovrDataNewSound(lua_State* L) {
 }
 
 static const luaL_Reg lovrData[] = {
+  { "compress", l_lovrDataCompress },
+  { "decompress", l_lovrDataDecompress },
   { "newAudioStream", l_lovrDataNewAudioStream },
   { "newBlob", l_lovrDataNewBlob },
   { "newBlobView", l_lovrDataNewBlobView },

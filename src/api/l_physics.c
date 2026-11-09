@@ -37,11 +37,15 @@ static int l_lovrPhysicsNewWorld(lua_State* L) {
     .maxColliders = 16384,
     .threadSafe = true,
     .allowSleep = true,
+    .linearDamping = .05f,
+    .angularDamping = .05f,
     .stabilization = .2f,
     .maxOverlap = .01f,
     .restitutionThreshold = 1.f,
     .velocitySteps = 10,
-    .positionSteps = 2
+    .positionSteps = 2,
+    .timeBeforeSleep = 0.5f,
+    .sleepVelocityThreshold = 0.03f
   };
 
   if (lua_istable(L, 1)) {
@@ -55,6 +59,22 @@ static int l_lovrPhysicsNewWorld(lua_State* L) {
 
     lua_getfield(L, 1, "allowSleep");
     if (!lua_isnil(L, -1)) info.allowSleep = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, 1, "timeBeforeSleep");
+    if (!lua_isnil(L, -1)) info.timeBeforeSleep = luax_checkfloat(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, 1, "sleepVelocityThreshold");
+    if (!lua_isnil(L, -1)) info.sleepVelocityThreshold = luax_checkfloat(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, 1, "linearDamping");
+    if (!lua_isnil(L, -1)) info.linearDamping = luax_checkfloat(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, 1, "angularDamping");
+    if (!lua_isnil(L, -1)) info.angularDamping = luax_checkfloat(L, -1);
     lua_pop(L, 1);
 
     lua_getfield(L, 1, "stabilization");

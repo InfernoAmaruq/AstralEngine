@@ -32,6 +32,7 @@ StringEntry lovrEventType[] = {
   [EVENT_THREAD_ERROR] = ENTRY("threaderror"),
 #endif
   [EVENT_FILECHANGED] = ENTRY("filechanged"),
+  [EVENT_FILEDROPPED] = ENTRY("filedropped"),
   [EVENT_PERMISSION] = ENTRY("permission"),
 #ifdef LOVR_ENABLE_CONTROLLER
   [EVENT_CONTROLLER_CHANGED] = ENTRY("controllerchanged"),
@@ -147,6 +148,11 @@ static int nextEvent(lua_State* L) {
       lovrFree(event.data.file.oldpath);
       return 4;
 
+    case EVENT_FILEDROPPED:
+      lua_pushstring(L, event.data.drop.path);
+      lovrFree(event.data.drop.path);
+      return 2;
+
     case EVENT_PERMISSION:
       luax_pushenum(L, Permission, event.data.permission.permission);
       lua_pushboolean(L, event.data.permission.granted);
@@ -158,6 +164,7 @@ static int nextEvent(lua_State* L) {
         luax_pushvariant(L, variant);
         lovrVariantDestroy(variant);
       }
+      lovrFree(event.data.custom.data);
       return event.data.custom.count + 1;
 
     default:

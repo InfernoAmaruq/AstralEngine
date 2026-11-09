@@ -79,6 +79,7 @@ static int l_lovrTextureHasUsage(lua_State* L) {
     int bit = luax_checkenum(L, i, TextureUsage, NULL);
     if (~info->usage & (1 << bit)) {
       lua_pushboolean(L, false);
+      return 1;
     }
   }
   lua_pushboolean(L, true);
@@ -102,8 +103,9 @@ static int l_lovrTextureNewReadback(lua_State* L) {
   return 1;
 }
 
-static bool luax_pollreadback(void** context) {
-  return lovrReadbackPoll(*context);
+static bool luax_pollreadback(void** context, bool* ready) {
+  *ready = lovrReadbackPoll(*context);
+  return true;
 }
 
 static bool luax_waitreadback(void** context) {
@@ -166,7 +168,7 @@ static int l_lovrTextureSetPixels(lua_State* L) {
 
   Texture* src = luax_totype(L, 2, Texture);
 
-  if (texture) {
+  if (src) {
     Texture* dst = texture;
     uint32_t dstOffset[4];
     uint32_t srcOffset[4];

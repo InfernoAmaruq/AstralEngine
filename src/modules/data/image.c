@@ -1,4 +1,5 @@
 #include "data/image.h"
+#include "data/data.h"
 #include "data/blob.h"
 #include "util.h"
 #include "lib/stb/stb_image.h"
@@ -371,31 +372,6 @@ bool lovrImageCopy(Image* src, Image* dst, uint32_t srcOffset[2], uint32_t dstOf
   return true;
 }
 
-static uint32_t crc_lookup[256];
-static bool crc_ready = false;
-static void crc_init(void) {
-  if (!crc_ready) {
-    crc_ready = true;
-    for (uint32_t i = 0; i < 256; i++) {
-      uint32_t x = i;
-      for (uint32_t b = 0; b < 8; b++) {
-        if (x & 1) {
-          x = 0xedb88320L ^ (x >> 1);
-        } else {
-          x >>= 1;
-        }
-        crc_lookup[i] = x;
-      }
-    }
-  }
-}
-
-static uint32_t crc32(uint8_t* data, size_t length) {
-  uint32_t c = 0xffffffff;
-  for (size_t i = 0; i < length; i++) c = crc_lookup[(c ^ data[i]) & 0xff] ^ (c >> 8);
-  return c ^ 0xffffffff;
-}
-
 Blob* lovrImageEncode(Image* image) {
   uint8_t depth;
 
@@ -442,7 +418,6 @@ Blob* lovrImageEncode(Image* image) {
   size += 4 + strlen("IEND") + 4;
   uint8_t* data = lovrMalloc(size);
 
-  crc_init();
   uint32_t crc;
 
   // Signature
@@ -453,7 +428,7 @@ Blob* lovrImageEncode(Image* image) {
   memcpy(data, (uint8_t[4]) { 0, 0, 0, sizeof(header) }, 4);
   memcpy(data + 4, "IHDR", 4);
   memcpy(data + 8, header, sizeof(header));
-  crc = crc32(data + 4, 4 + sizeof(header));
+  crc = lovrDataCRC32(data + 4, 4 + sizeof(header));
   memcpy(data + 8 + sizeof(header), (uint8_t[4]) { crc >> 24, crc >> 16, crc >> 8, crc >> 0 }, 4);
   data += 8 + sizeof(header) + 4;
 
@@ -523,14 +498,14 @@ Blob* lovrImageEncode(Image* image) {
     memcpy(p, (uint8_t[4]) { s2 >> 8, s2 >> 0, s1 >> 8, s1 >> 0 }, 4);
   }
 
-  crc = crc32(data + 4, idatSize + 4);
+  crc = lovrDataCRC32(data + 4, idatSize + 4);
   memcpy(data + 8 + idatSize, (uint8_t[4]) { crc >> 24, crc >> 16, crc >> 8, crc }, 4);
   data += 8 + idatSize + 4;
 
   // IEND
   memcpy(data, (uint8_t[4]) { 0 }, 4);
   memcpy(data + 4, "IEND", 4);
-  crc = crc32(data + 4, 4);
+  crc = lovrDataCRC32(data + 4, 4);
   memcpy(data + 8, (uint8_t[4]) { crc >> 24, crc >> 16, crc >> 8, crc >> 0 }, 4);
   data += 8 + 4;
 
@@ -538,7 +513,7 @@ Blob* lovrImageEncode(Image* image) {
 }
 
 static bool loadDDS(Blob* blob, Image** result) {
-  enum { DDPF_FOURCC = 0x4, DDPF_RGB = 0x40 };
+  enum { DDPF_FOURCC = 0x4, DDPF_RGB = 0x40, DDPF_LUMINANCE = 0x20000 };
   enum { DDSD_DEPTH = 0x800000 };
   enum { DDS_RESOURCE_MISC_TEXTURECUBE = 0x4 };
   enum { DDS_ALPHA_MODE_PREMULTIPLIED = 0x2 };
@@ -898,6 +873,14 @@ static bool loadDDS(Blob* blob, Image** result) {
     else if (header->format.fourCC == 0x73) format = FORMAT_RG32F;
     else if (header->format.fourCC == 0x74) format = FORMAT_RGBA32F;
     else return lovrSetError("DDS file uses an unsupported FourCC format (%d)", header->format.fourCC);
+  } else if (header->format.flags & DDPF_LUMINANCE) {
+    if (header->format.rgbBitCount == 8 && header->format.rMask == 0x000000ff) {
+      format = FORMAT_R8;
+    } else if (header->format.rgbBitCount == 16 && header->format.rMask == 0x0000ffff) {
+      format = FORMAT_R16;
+    } else {
+      return lovrSetError("DDS file uses an unsupported DDPF_LUMINANCE format");
+    }
   } else {
     return lovrSetError("DDS file uses an unsupported format"); // TODO could handle more uncompressed formats
   }
@@ -1190,48 +1173,52 @@ static bool loadKTX2(Blob* blob, Image** result) {
     uint32_t kvdByteLength;
     uint64_t sgdByteOffset;
     uint64_t sgdByteLength;
-    struct {
-      uint64_t byteOffset;
-      uint64_t byteLength;
-      uint64_t uncompressedLength;
-    } levels[1];
   } KTX2Header;
+
+  typedef struct {
+    uint64_t byteOffset;
+    uint64_t byteLength;
+    uint64_t uncompressedLength;
+  } KTX2Level;
 
   char* data = blob->data;
   size_t length = blob->size;
-  KTX2Header* header = (KTX2Header*) data;
 
   uint8_t magic[] = { 0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A };
 
-  if (length < sizeof(KTX2Header) || memcmp(header->magic, magic, sizeof(magic))) {
+  if (length < sizeof(KTX2Header) || memcmp(data, magic, sizeof(magic))) {
     return true;
   }
 
-  lovrCheck(header->pixelWidth > 0, "KTX image dimensions must be positive");
-  lovrCheck(header->pixelHeight > 0, "Unable to load 1D KTX images");
-  lovrCheck(header->pixelDepth == 0, "Unable to load 3D KTX images");
-  lovrCheck(header->faceCount == 1 || header->faceCount == 6, "Invalid KTX file (faceCount must be 1 or 6)");
-  lovrCheck(header->layerCount == 0 || header->faceCount == 1, "Unable to load cubemap array KTX images");
-  lovrCheck(!header->compression, "Supercompressed KTX files are not currently supported");
+  KTX2Header header;
+  memcpy(&header, data, sizeof(header));
 
-  uint32_t layers = MAX(header->layerCount, 1);
-  uint32_t levels = MAX(header->levelCount, 1);
+  uint32_t layers = MAX(header.layerCount, 1);
+  uint32_t levels = MAX(header.levelCount, 1);
+
+  lovrCheck(header.pixelWidth > 0, "KTX image dimensions must be positive");
+  lovrCheck(header.pixelHeight > 0, "Unable to load 1D KTX images");
+  lovrCheck(header.pixelDepth == 0, "Unable to load 3D KTX images");
+  lovrCheck(header.faceCount == 1 || header.faceCount == 6, "Invalid KTX file (faceCount must be 1 or 6)");
+  lovrCheck(header.layerCount == 0 || header.faceCount == 1, "Unable to load cubemap array KTX images");
+  lovrCheck(!header.compression, "Supercompressed KTX files are not currently supported");
+  lovrCheck(length >= sizeof(KTX2Header) + levels * sizeof(KTX2Level), "KTX file overflow");
 
   Image* image = lovrCalloc(offsetof(Image, mipmaps) + levels * sizeof(Mipmap));
   image->ref = 1;
-  image->width = header->pixelWidth;
-  image->height = header->pixelHeight;
+  image->width = header.pixelWidth;
+  image->height = header.pixelHeight;
   image->layers = layers;
   image->levels = levels;
   image->blob = blob;
 
-  if (header->faceCount == 6) {
+  if (header.faceCount == 6) {
     image->flags |= IMAGE_CUBEMAP;
     image->layers = 6;
   }
 
   // Format
-  switch (header->vkFormat) {
+  switch (header.vkFormat) {
     case 9:   image->format = FORMAT_R8; break;
     case 16:  image->format = FORMAT_RG8; break;
     case 37:  image->format = FORMAT_RGBA8; break;
@@ -1288,21 +1275,21 @@ static bool loadKTX2(Blob* blob, Image** result) {
   uint32_t width = image->width;
   uint32_t height = image->height;
   for (uint32_t i = 0; i < image->levels; i++) {
-    uint64_t offset = header->levels[i].byteOffset;
-    uint64_t size = header->levels[i].byteLength;
-    size_t stride = size / image->layers;
+    KTX2Level level;
+    memcpy(&level, data + sizeof(KTX2Header) + i * sizeof(KTX2Level), sizeof(KTX2Level));
 
-    if (offset + size > blob->size) {
+    if (level.byteOffset + level.byteLength > blob->size) {
       lovrFree(image);
       return lovrSetError("KTX file overflow");
     }
 
-    if (measure(width, height, image->format) != size) {
+    if (measure(width, height, image->format) != level.byteLength) {
       lovrFree(image);
       return lovrSetError("KTX size mismatch");
     }
 
-    image->mipmaps[i] = (Mipmap) { data + offset, stride, stride };
+    size_t stride = level.byteLength / image->layers;
+    image->mipmaps[i] = (Mipmap) { data + level.byteOffset, stride, stride };
     width = MAX(width >> 1, 1);
     height = MAX(height >> 1, 1);
   }

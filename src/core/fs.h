@@ -22,14 +22,14 @@ typedef enum {
 } fs_error;
 
 typedef enum {
-  FILE_DIRECTORY,
-  FILE_REGULAR
+  FS_DIRECTORY,
+  FS_REGULAR
 } fs_type;
 
 typedef struct {
+  fs_type type;
   uint64_t size;
   uint64_t lastModified;
-  fs_type type;
 } fs_info;
 
 typedef void fs_list_cb(void*, const char*);
@@ -47,3 +47,4 @@ fs_error fs_stat(const char* path, fs_info* info);
 fs_error fs_remove(const char* path);
 fs_error fs_mkdir(const char* path);
 fs_error fs_list(const char* path, fs_list_cb* callback, void* context);
+fs_error fs_resolve(const char* path, char* dst, size_t capacity);

@@ -81,7 +81,7 @@ StringEntry lovrDeviceButton[] = {
   [BUTTON_DPAD_DOWN] = ENTRY("dpdown"),
   [BUTTON_DPAD_LEFT] = ENTRY("dpleft"),
   [BUTTON_DPAD_RIGHT] = ENTRY("dpright"),
-  [BUTTON_BUMPER] = ENTRY("bumper"),
+  [BUTTON_SHOULDER] = ENTRY("shoulder"),
   [BUTTON_NIB] = ENTRY("nib"),
   { 0 }
 };
@@ -125,26 +125,28 @@ static int l_lovrHeadsetGetFeatures(lua_State* L) {
   lovrHeadsetGetFeatures(&features);
   lua_newtable(L);
   lua_pushboolean(L, features.battery), lua_setfield(L, -2, "battery");
-  lua_pushboolean(L, features.overlay), lua_setfield(L, -2, "overlay");
-  lua_pushboolean(L, features.proximity), lua_setfield(L, -2, "proximity");
-  lua_pushboolean(L, features.passthrough), lua_setfield(L, -2, "passthrough");
-  lua_pushboolean(L, features.refreshRate), lua_setfield(L, -2, "refreshRate");
-  lua_pushboolean(L, features.depthSubmission), lua_setfield(L, -2, "depthSubmission");
-  lua_pushboolean(L, features.eyeTracking), lua_setfield(L, -2, "eyeTracking");
-  lua_pushboolean(L, features.handTracking), lua_setfield(L, -2, "handTracking");
-  lua_pushboolean(L, features.handTrackingElbow), lua_setfield(L, -2, "handTrackingElbow");
   lua_pushboolean(L, features.bodyTracking), lua_setfield(L, -2, "bodyTracking");
-  lua_pushboolean(L, features.keyboardTracking), lua_setfield(L, -2, "keyboardTracking");
-  lua_pushboolean(L, features.viveTrackers), lua_setfield(L, -2, "viveTrackers");
-  lua_pushboolean(L, features.handModel), lua_setfield(L, -2, "handModel");
   lua_pushboolean(L, features.controllerModel), lua_setfield(L, -2, "controllerModel");
   lua_pushboolean(L, features.controllerSkeleton), lua_setfield(L, -2, "controllerSkeleton");
   lua_pushboolean(L, features.cubeBackground), lua_setfield(L, -2, "cubeBackground");
+  lua_pushboolean(L, features.depthSubmission), lua_setfield(L, -2, "depthSubmission");
   lua_pushboolean(L, features.equirectBackground), lua_setfield(L, -2, "equirectBackground");
+  lua_pushboolean(L, features.eyeTracking), lua_setfield(L, -2, "eyeTracking");
+  lua_pushboolean(L, features.foveation), lua_setfield(L, -2, "foveation");
+  lua_pushboolean(L, features.foveationEyeTracked), lua_setfield(L, -2, "foveationEyeTracked");
+  lua_pushboolean(L, features.handModel), lua_setfield(L, -2, "handModel");
+  lua_pushboolean(L, features.handTracking), lua_setfield(L, -2, "handTracking");
+  lua_pushboolean(L, features.handTrackingElbow), lua_setfield(L, -2, "handTrackingElbow");
+  lua_pushboolean(L, features.keyboardTracking), lua_setfield(L, -2, "keyboardTracking");
   lua_pushboolean(L, features.layerColor), lua_setfield(L, -2, "layerColor");
   lua_pushboolean(L, features.layerCurve), lua_setfield(L, -2, "layerCurve");
   lua_pushboolean(L, features.layerDepthTest), lua_setfield(L, -2, "layerDepthTest");
   lua_pushboolean(L, features.layerFilter), lua_setfield(L, -2, "layerFilter");
+  lua_pushboolean(L, features.overlay), lua_setfield(L, -2, "overlay");
+  lua_pushboolean(L, features.passthrough), lua_setfield(L, -2, "passthrough");
+  lua_pushboolean(L, features.proximity), lua_setfield(L, -2, "proximity");
+  lua_pushboolean(L, features.refreshRate), lua_setfield(L, -2, "refreshRate");
+  lua_pushboolean(L, features.viveTrackers), lua_setfield(L, -2, "viveTrackers");
   return 1;
 }
 
@@ -168,8 +170,11 @@ static int l_lovrHeadsetIsActive(lua_State* L) {
 }
 
 static int l_lovrHeadsetIsVisible(lua_State* L) {
-  lua_pushboolean(L, lovrHeadsetIsVisible());
-  return 1;
+  bool main;
+  bool visible = lovrHeadsetIsVisible(&main);
+  lua_pushboolean(L, visible);
+  lua_pushboolean(L, main);
+  return 2;
 }
 
 static int l_lovrHeadsetIsFocused(lua_State* L) {
@@ -250,25 +255,32 @@ static int l_lovrHeadsetGetRefreshRates(lua_State* L) {
 
 static int l_lovrHeadsetGetFoveation(lua_State* L) {
   FoveationLevel level;
-  bool dynamic;
-  lovrHeadsetGetFoveation(&level, &dynamic);
+  bool dynamic, eyeTracked;
+  lovrHeadsetGetFoveation(&level, &dynamic, &eyeTracked);
   luax_pushenum(L, FoveationLevel, level);
   lua_pushboolean(L, dynamic);
+  lua_pushboolean(L, eyeTracked);
   return 2;
 }
 
 static int l_lovrHeadsetSetFoveation(lua_State* L) {
   if (lua_isnoneornil(L, 1)) {
-    bool success = lovrHeadsetSetFoveation(FOVEATION_NONE, false);
+    bool success = lovrHeadsetSetFoveation(FOVEATION_NONE, false, false);
     lua_pushboolean(L, success);
     return 1;
   } else {
     FoveationLevel level = luax_checkenum(L, 1, FoveationLevel, NULL);
-    bool dynamic = lua_isnoneornil(L, -1) ? true : lua_toboolean(L, 2);
-    bool success = lovrHeadsetSetFoveation(level, dynamic);
+    bool dynamic = lua_isnoneornil(L, 2) ? true : lua_toboolean(L, 2);
+    bool eyeTracked = lua_isnoneornil(L, 3) ? true : lua_toboolean(L, 3);
+    bool success = lovrHeadsetSetFoveation(level, dynamic, eyeTracked);
     lua_pushboolean(L, success);
     return 1;
   }
+}
+
+static int l_lovrHeadsetIsHDR(lua_State* L) {
+  lua_pushboolean(L, lovrHeadsetIsHDR());
+  return 1;
 }
 
 static int l_lovrHeadsetGetPassthrough(lua_State* L) {
@@ -1028,6 +1040,7 @@ static const luaL_Reg lovrHeadset[] = {
   { "getRefreshRates", l_lovrHeadsetGetRefreshRates },
   { "getFoveation", l_lovrHeadsetGetFoveation },
   { "setFoveation", l_lovrHeadsetSetFoveation },
+  { "isHDR", l_lovrHeadsetIsHDR },
   { "getPassthrough", l_lovrHeadsetGetPassthrough },
   { "setPassthrough", l_lovrHeadsetSetPassthrough },
   { "getPassthroughModes", l_lovrHeadsetGetPassthroughModes },
@@ -1086,11 +1099,14 @@ int luaopen_lovr_headset(lua_State* L) {
   luax_registertype(L, Layer);
 
   HeadsetConfig config = {
-    .supersample = 1.f,
     .seated = false,
     .mask = true,
     .stencil = false,
     .antialias = true,
+    .hdr = false,
+    .supersample = 1.f,
+    .dynamicResolution = false,
+    .compressedFoveation = false,
     .submitDepth = true,
     .overlay = false,
     .overlayOrder = 0,
@@ -1101,14 +1117,6 @@ int luaopen_lovr_headset(lua_State* L) {
   if (lua_istable(L, -1)) {
     lua_getfield(L, -1, "headset");
     if (lua_istable(L, -1)) {
-      lua_getfield(L, -1, "supersample");
-      if (lua_type(L, -1) == LUA_TBOOLEAN) {
-        config.supersample = lua_toboolean(L, -1) ? 2.f : 1.f;
-      } else {
-        config.supersample = luax_optfloat(L, -1, 1.f);
-      }
-      lua_pop(L, 1);
-
       lua_getfield(L, -1, "debug");
       config.debug = lua_toboolean(L, -1);
       lua_pop(L, 1);
@@ -1127,6 +1135,26 @@ int luaopen_lovr_headset(lua_State* L) {
 
       lua_getfield(L, -1, "antialias");
       config.antialias = lua_isnil(L, -1) ? true : lua_toboolean(L, -1);
+      lua_pop(L, 1);
+
+      lua_getfield(L, -1, "hdr");
+      config.hdr = lua_toboolean(L, -1);
+      lua_pop(L, 1);
+
+      lua_getfield(L, -1, "supersample");
+      if (lua_type(L, -1) == LUA_TBOOLEAN) {
+        config.supersample = lua_toboolean(L, -1) ? 2.f : 1.f;
+      } else {
+        config.supersample = luax_optfloat(L, -1, 1.f);
+      }
+      lua_pop(L, 1);
+
+      lua_getfield(L, -1, "dynamicresolution");
+      config.dynamicResolution = lua_toboolean(L, -1);
+      lua_pop(L, 1);
+
+      lua_getfield(L, -1, "compressedfoveation");
+      config.compressedFoveation = lua_toboolean(L, -1);
       lua_pop(L, 1);
 
       lua_getfield(L, -1, "submitdepth");

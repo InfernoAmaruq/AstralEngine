@@ -224,6 +224,7 @@ typedef struct {
   bool swapchain;
   bool colorspace;
   bool depthResolve;
+  bool storeOpNone;
   bool formatList;
   bool renderPass2;
   bool synchronization2;
@@ -231,6 +232,8 @@ typedef struct {
   bool timelineSemaphore;
   bool scalarBlockLayout;
   bool foveation;
+  bool foveation2;
+  bool foveationOffset;
   bool pipelineCacheControl;
   bool memoryBudget;
   bool accelerationStructure;
@@ -244,6 +247,10 @@ typedef struct {
   bool formatFlags2;
   bool hostImageCopy;
   bool atomicFloat;
+  bool calibratedTimestamps;
+  bool float16Int8;
+  bool storage8;
+  bool storage16;
 } gpu_extensions;
 
 // State
@@ -304,7 +311,7 @@ static uint64_t getFinishedTick(void);
 static bool hasLayer(VkLayerProperties* layers, uint32_t count, const char* layer);
 static bool hasExtension(VkExtensionProperties* extensions, uint32_t count, const char* extension);
 static VkBufferUsageFlags getBufferUsage(gpu_buffer_type type);
-static bool transitionAttachment(gpu_texture* texture, bool begin, bool resolve, bool discard, VkImageMemoryBarrier2KHR* barrier);
+static bool transitionAttachment(gpu_texture* texture, bool begin, bool resolve, bool discard, bool readonly, VkImageMemoryBarrier2KHR* barrier);
 static VkImageLayout getNaturalLayout(uint32_t usage);
 static VkFormat convertFormat(gpu_texture_format format, int colorspace);
 static VkFormat convertAttributeType(gpu_attribute_type type);
@@ -408,6 +415,7 @@ static void error(const char* message);
   X(vkCmdEndRenderPass2KHR)\
   X(vkCmdBeginRenderingKHR)\
   X(vkCmdEndRenderingKHR)\
+  X(vkCmdEndRendering2EXT)\
   X(vkCreateImageView)\
   X(vkDestroyImageView)\
   X(vkCreateFramebuffer)\
@@ -447,7 +455,8 @@ static void error(const char* message);
   X(vkDestroyAccelerationStructureKHR)\
   X(vkCmdBuildAccelerationStructuresKHR)\
   X(vkCopyMemoryToImageEXT)\
-  X(vkTransitionImageLayoutEXT)
+  X(vkTransitionImageLayoutEXT)\
+  X(vkGetCalibratedTimestampsKHR)
 
 // Used to load/declare Vulkan functions without lots of clutter
 #define GPU_LOAD_ANONYMOUS(fn) fn = (PFN_##fn) vkGetInstanceProcAddr(NULL, #fn);
@@ -700,7 +709,8 @@ bool gpu_texture_init(gpu_texture* texture, gpu_texture_info* info) {
     .flags =
       (info->type == GPU_TEXTURE_3D ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0) |
       (info->type == GPU_TEXTURE_CUBE ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0) |
-      (mutableFormat ? (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) : 0),
+      (mutableFormat ? (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) : 0) |
+      (info->foveationOffset ? VK_IMAGE_CREATE_FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT : 0),
     .imageType = imageTypes[info->type],
     .format = convertFormat(texture->format, info->srgb),
     .extent.width = info->size[0],
@@ -2281,17 +2291,18 @@ void gpu_render_begin(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writ
 
   bool BEGIN = true;
   bool RESOLVE = true;
+  bool READONLY = true;
 
   for (uint32_t i = 0; i < 4 && canvas->color[i].texture; i++) {
     bool DISCARD = canvas->color[i].load != GPU_LOAD_OP_KEEP;
-    barrierCount += transitionAttachment(canvas->color[i].texture, BEGIN, !RESOLVE, DISCARD, &barriers[barrierCount]);
-    barrierCount += transitionAttachment(canvas->color[i].resolve, BEGIN, RESOLVE, true, &barriers[barrierCount]);
+    barrierCount += transitionAttachment(canvas->color[i].texture, BEGIN, !RESOLVE, DISCARD, !READONLY, &barriers[barrierCount]);
+    barrierCount += transitionAttachment(canvas->color[i].resolve, BEGIN, RESOLVE, true, !READONLY, &barriers[barrierCount]);
   }
 
   if (canvas->depth.texture) {
-    bool DISCARD = canvas->depth.load != GPU_LOAD_OP_KEEP;
-    barrierCount += transitionAttachment(canvas->depth.texture, BEGIN, !RESOLVE, DISCARD, &barriers[barrierCount]);
-    barrierCount += transitionAttachment(canvas->depth.resolve, BEGIN, RESOLVE, true, &barriers[barrierCount]);
+    bool DISCARD = canvas->depth.load != GPU_LOAD_OP_KEEP && !canvas->depth.readonly;
+    barrierCount += transitionAttachment(canvas->depth.texture, BEGIN, !RESOLVE, DISCARD, canvas->depth.readonly, &barriers[barrierCount]);
+    barrierCount += transitionAttachment(canvas->depth.resolve, BEGIN, RESOLVE, true, !READONLY, &barriers[barrierCount]);
   }
 
   if (barrierCount > 0) {
@@ -2339,19 +2350,19 @@ void gpu_render_begin(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writ
       depth = (VkRenderingAttachmentInfo) {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = canvas->depth.texture->view,
-        .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL_KHR,
+        .imageLayout = canvas->depth.readonly ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL_KHR,
         .resolveMode = canvas->depth.resolve ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE,
         .resolveImageView = canvas->depth.resolve ? canvas->depth.resolve->view : VK_NULL_HANDLE,
         .resolveImageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL_KHR,
-        .loadOp = loadOps[canvas->depth.load],
-        .storeOp = storeOps[canvas->depth.save],
+        .loadOp = canvas->depth.readonly ? VK_ATTACHMENT_LOAD_OP_LOAD : loadOps[canvas->depth.load],
+        .storeOp = canvas->depth.readonly && state.extensions.storeOpNone ? VK_ATTACHMENT_STORE_OP_NONE_EXT : storeOps[canvas->depth.save],
         .clearValue.depthStencil.depth = canvas->depth.clear
       };
 
       if (hasStencil) {
         stencil = depth;
-        stencil.loadOp = loadOps[canvas->depth.stencilLoad];
-        stencil.storeOp = storeOps[canvas->depth.stencilSave];
+        stencil.loadOp = canvas->depth.readonly ? VK_ATTACHMENT_LOAD_OP_LOAD : loadOps[canvas->depth.stencilLoad];
+        stencil.storeOp = canvas->depth.readonly && state.extensions.storeOpNone ? VK_ATTACHMENT_STORE_OP_NONE_EXT : storeOps[canvas->depth.stencilSave];
         stencil.clearValue.depthStencil.stencil = canvas->depth.stencilClear;
       }
     }
@@ -2443,7 +2454,7 @@ void gpu_render_begin(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writ
 
       references[referenceIndex] = (VkAttachmentReference2) {
         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
-        .layout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL_KHR,
+        .layout = canvas->depth.readonly ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL_KHR,
         .attachment = index
       };
 
@@ -2451,9 +2462,9 @@ void gpu_render_begin(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writ
         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
         .format = convertFormat(canvas->depth.texture->format, LINEAR),
         .samples = canvas->depth.texture->samples,
-        .loadOp = loadOps[canvas->depth.load],
+        .loadOp = canvas->depth.readonly ? VK_ATTACHMENT_LOAD_OP_LOAD : loadOps[canvas->depth.load],
         .storeOp = canvas->depth.resolve ? VK_ATTACHMENT_STORE_OP_DONT_CARE : storeOps[canvas->depth.save],
-        .stencilLoadOp = loadOps[canvas->depth.stencilLoad],
+        .stencilLoadOp = canvas->depth.readonly ? VK_ATTACHMENT_LOAD_OP_LOAD : loadOps[canvas->depth.stencilLoad],
         .stencilStoreOp = canvas->depth.resolve ? VK_ATTACHMENT_STORE_OP_DONT_CARE : storeOps[canvas->depth.stencilSave],
         .initialLayout = references[referenceIndex].layout,
         .finalLayout = references[referenceIndex].layout
@@ -2597,9 +2608,28 @@ void gpu_render_begin(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writ
   }
 }
 
-void gpu_render_end(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writes* timestamps) {
+void gpu_render_end(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writes* timestamps, int32_t* offsets, uint32_t offsetCount) {
   if (state.extensions.dynamicRendering) {
-    vkCmdEndRenderingKHR(stream->commands);
+    if (state.extensions.foveationOffset && offsetCount > 0) {
+      VkOffset2D foveationOffsets[2] = { 0 };
+      offsetCount = MIN(offsetCount, COUNTOF(foveationOffsets));
+
+      for (uint32_t i = 0; i < offsetCount; i++) {
+        foveationOffsets[i].x = offsets[2 * i + 0];
+        foveationOffsets[i].y = offsets[2 * i + 1];
+      }
+
+      vkCmdEndRendering2EXT(stream->commands, &(VkRenderingEndInfoEXT) {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_EXT,
+        .pNext = &(VkRenderPassFragmentDensityMapOffsetEndInfoEXT) {
+          .sType = VK_STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT,
+          .fragmentDensityOffsetCount = offsetCount,
+          .pFragmentDensityOffsets = foveationOffsets
+        }
+      });
+    } else {
+      vkCmdEndRenderingKHR(stream->commands);
+    }
   } else {
     vkCmdEndRenderPass2KHR(stream->commands, &(VkSubpassEndInfo) {
       .sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO
@@ -2620,14 +2650,15 @@ void gpu_render_end(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writes
   bool BEGIN = true;
   bool RESOLVE = true;
   bool DISCARD = true;
+  bool READONLY = true;
 
   for (uint32_t i = 0; i < 4 && canvas->color[i].texture; i++) {
-    barrierCount += transitionAttachment(canvas->color[i].texture, !BEGIN, !RESOLVE, !DISCARD, &barriers[barrierCount]);
-    barrierCount += transitionAttachment(canvas->color[i].resolve, !BEGIN, RESOLVE, !DISCARD, &barriers[barrierCount]);
+    barrierCount += transitionAttachment(canvas->color[i].texture, !BEGIN, !RESOLVE, !DISCARD, !READONLY, &barriers[barrierCount]);
+    barrierCount += transitionAttachment(canvas->color[i].resolve, !BEGIN, RESOLVE, !DISCARD, !READONLY, &barriers[barrierCount]);
   }
 
-  barrierCount += transitionAttachment(canvas->depth.texture, !BEGIN, !RESOLVE, !DISCARD, &barriers[barrierCount]);
-  barrierCount += transitionAttachment(canvas->depth.resolve, !BEGIN, RESOLVE, !DISCARD, &barriers[barrierCount]);
+  barrierCount += transitionAttachment(canvas->depth.texture, !BEGIN, !RESOLVE, !DISCARD, canvas->depth.readonly, &barriers[barrierCount]);
+  barrierCount += transitionAttachment(canvas->depth.resolve, !BEGIN, RESOLVE, !DISCARD, !READONLY, &barriers[barrierCount]);
 
   if (barrierCount > 0) {
     vkCmdPipelineBarrier2KHR(stream->commands, &(VkDependencyInfoKHR) {
@@ -2748,9 +2779,10 @@ void gpu_copy_textures(gpu_stream* stream, gpu_texture* src, gpu_texture* dst, u
   });
 }
 
-void gpu_copy_buffer_texture(gpu_stream* stream, gpu_buffer* src, gpu_texture* dst, uint32_t srcOffset, uint32_t dstOffset[4], uint32_t extent[3]) {
+void gpu_copy_buffer_texture(gpu_stream* stream, gpu_buffer* src, gpu_texture* dst, uint32_t srcOffset, uint32_t dstOffset[4], uint32_t extent[3], uint32_t texelsPerRow) {
   VkBufferImageCopy region = {
     .bufferOffset = srcOffset,
+    .bufferRowLength = texelsPerRow,
     .imageSubresource.aspectMask = dst->aspect,
     .imageSubresource.mipLevel = dstOffset[3],
     .imageSubresource.baseArrayLayer = dst->layers ? dstOffset[2] : 0,
@@ -2777,7 +2809,7 @@ void gpu_copy_texture_buffer(gpu_stream* stream, gpu_texture* src, gpu_buffer* d
 }
 
 void gpu_copy_tally_buffer(gpu_stream* stream, gpu_tally* src, gpu_buffer* dst, uint32_t srcIndex, uint32_t dstOffset, uint32_t count) {
-  vkCmdCopyQueryPoolResults(stream->commands, src->handle, srcIndex, count, dst->handle, dstOffset, 4, VK_QUERY_RESULT_WAIT_BIT);
+  vkCmdCopyQueryPoolResults(stream->commands, src->handle, srcIndex, count, dst->handle, dstOffset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
 }
 
 void gpu_clear_buffer(gpu_stream* stream, gpu_buffer* buffer, uint32_t offset, uint32_t extent, uint32_t value) {
@@ -2870,7 +2902,7 @@ void gpu_build_tree(gpu_stream* stream, gpu_tree* tree, gpu_build_info* info) {
     .dstAccelerationStructure = tree->handle,
     .geometryCount = info->type == GPU_TREE_TOP ? 1 : info->count,
     .pGeometries = info->type == GPU_TREE_TOP ? &geometry : tree->geometries,
-    .scratchData = ALIGN(gpu_buffer_get_address(&tree->scratch, 0), 256)
+    .scratchData.deviceAddress = ALIGN(gpu_buffer_get_address(&tree->scratch, 0), 256)
   };
 
   VkAccelerationStructureBuildRangeInfoKHR range = { .primitiveCount = info->count };
@@ -3095,8 +3127,26 @@ bool gpu_init(gpu_config* config) {
     }
 
     if (!state.adapter) {
-      uint32_t deviceCount = 1;
-      VK(vkEnumeratePhysicalDevices(state.instance, &deviceCount, &state.adapter), "vkEnumeratePhysicalDevices") goto fail;
+      uint32_t deviceCount = 0;
+      VK(vkEnumeratePhysicalDevices(state.instance, &deviceCount, NULL), "vkEnumeratePhysicalDevices") goto fail;
+      VkPhysicalDevice* devices = config->fnAlloc(deviceCount * sizeof(VkPhysicalDevice));
+      VK(vkEnumeratePhysicalDevices(state.instance, &deviceCount, devices), "vkEnumeratePhysicalDevices") goto fail;
+
+      for (uint32_t i = 0; i < deviceCount; i++) {
+        VkPhysicalDeviceProperties2 properties2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        VkPhysicalDeviceProperties* properties = &properties2.properties;
+        vkGetPhysicalDeviceProperties2(devices[i], &properties2);
+        if (properties->deviceType == (config->lowPower ? VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU : VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)) {
+          state.adapter = devices[i];
+          break;
+        }
+      }
+
+      if (!state.adapter && deviceCount > 0) {
+        state.adapter = devices[0];
+      }
+
+      config->fnFree(devices);
     }
 
     */
@@ -3151,6 +3201,9 @@ bool gpu_init(gpu_config* config) {
     struct { const char* name; bool shouldEnable; bool* flag; } extensions[] = {
       { "VK_KHR_acceleration_structure", true, &state.extensions.accelerationStructure },
       { "VK_KHR_buffer_device_address", true, &state.extensions.bufferDeviceAddress },
+#ifndef __APPLE__
+      { "VK_KHR_calibrated_timestamps", true, &state.extensions.calibratedTimestamps },
+#endif
       { "VK_KHR_create_renderpass2", true, &state.extensions.renderPass2 },
       { "VK_KHR_deferred_host_operations", true, &state.extensions.deferredHostOperations },
       { "VK_KHR_swapchain", true, &state.extensions.swapchain },
@@ -3166,13 +3219,19 @@ bool gpu_init(gpu_config* config) {
       { "VK_KHR_timeline_semaphore", true, &state.extensions.timelineSemaphore },
       { "VK_KHR_copy_commands2", true, &state.extensions.copy2 },
       { "VK_KHR_format_feature_flags2", true, &state.extensions.formatFlags2 },
+      { "VK_KHR_shader_float16_int8", true, &state.extensions.float16Int8 },
+      { "VK_KHR_8bit_storage", true, &state.extensions.storage8 },
+      { "VK_KHR_16bit_storage", true, &state.extensions.storage16 },
       { "VK_EXT_descriptor_indexing", true, &state.extensions.descriptorIndexing },
       { "VK_EXT_scalar_block_layout", true, &state.extensions.scalarBlockLayout },
       { "VK_EXT_fragment_density_map", true, &state.extensions.foveation },
+      { "VK_EXT_fragment_density_map2", true, &state.extensions.foveation2 },
+      { "VK_EXT_fragment_density_map_offset", true, &state.extensions.foveationOffset },
       { "VK_EXT_pipeline_creation_cache_control", true, &state.extensions.pipelineCacheControl },
       { "VK_EXT_memory_budget", true, &state.extensions.memoryBudget },
       { "VK_EXT_host_image_copy", true, &state.extensions.hostImageCopy },
-      { "VK_EXT_shader_atomic_float", true, &state.extensions.atomicFloat }
+      { "VK_EXT_shader_atomic_float", true, &state.extensions.atomicFloat },
+      { "VK_EXT_load_store_op_none", true, &state.extensions.storeOpNone }
     };
 
     uint32_t extensionCount = 0;
@@ -3198,19 +3257,26 @@ bool gpu_init(gpu_config* config) {
 
     // Device Info
 
+    VkPhysicalDeviceFragmentDensityMapOffsetPropertiesEXT fragmentDensityMapOffsetProperties = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_OFFSET_PROPERTIES_EXT };
     VkPhysicalDeviceMultiviewProperties multiviewProperties = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES };
     VkPhysicalDeviceSubgroupProperties subgroupProperties = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, .pNext = &multiviewProperties };
     VkPhysicalDeviceProperties2 properties2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &subgroupProperties };
+
+    if (state.extensions.foveationOffset) {
+      fragmentDensityMapOffsetProperties.pNext = properties2.pNext;
+      properties2.pNext = &fragmentDensityMapOffsetProperties;
+    }
+
     vkGetPhysicalDeviceProperties2(state.adapter, &properties2);
 
     if (config->device) {
       VkPhysicalDeviceProperties* properties = &properties2.properties;
+      config->device->discrete = properties->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
       config->device->deviceId = properties->deviceID;
       config->device->vendorId = properties->vendorID;
       memcpy(config->device->deviceName, properties->deviceName, MIN(sizeof(config->device->deviceName), sizeof(properties->deviceName)));
       config->device->renderer = "Vulkan";
       config->device->subgroupSize = subgroupProperties.subgroupSize;
-      config->device->discrete = properties->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     }
 
     // Limits
@@ -3251,10 +3317,13 @@ bool gpu_init(gpu_config* config) {
       config->limits->pushConstantSize = limits->maxPushConstantsSize;
       config->limits->indirectDrawCount = limits->maxDrawIndirectCount;
       config->limits->instances = multiviewProperties.maxMultiviewInstanceIndex;
-      config->limits->timestampPeriod = limits->timestampPeriod;
+      config->limits->foveationOffsetAlign[0] = MAX(fragmentDensityMapOffsetProperties.fragmentDensityOffsetGranularity.width, 1);
+      config->limits->foveationOffsetAlign[1] = MAX(fragmentDensityMapOffsetProperties.fragmentDensityOffsetGranularity.height, 1);
       config->limits->anisotropy = limits->maxSamplerAnisotropy;
       config->limits->pointSize = limits->pointSizeRange[1];
     }
+
+    config->device->timestampScale = (double) properties2.properties.limits.timestampPeriod * 1e-9;
 
     // Features
 
@@ -3262,18 +3331,24 @@ bool gpu_init(gpu_config* config) {
 
     VkPhysicalDeviceFeatures2 supported = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     VkPhysicalDeviceMultiviewFeatures multiviewFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
-    VkPhysicalDeviceShaderDrawParameterFeatures shaderDrawParameterFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETER_FEATURES };
     VkPhysicalDeviceSynchronization2FeaturesKHR synchronization2Features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR };
+    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timelineSemaphoreFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR };
+    VkPhysicalDeviceShaderDrawParameterFeatures shaderDrawParameterFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETER_FEATURES };
     VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
     VkPhysicalDeviceScalarBlockLayoutFeaturesEXT scalarBlockLayoutFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES_EXT };
     VkPhysicalDeviceFragmentDensityMapFeaturesEXT fragmentDensityMapFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT };
+    VkPhysicalDeviceFragmentDensityMapOffsetFeaturesEXT fragmentDensityMapOffsetFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_OFFSET_FEATURES_EXT };
     VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT pipelineCreationCacheControlFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT };
-    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timelineSemaphoreFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR };
     VkPhysicalDeviceBufferDeviceAddressFeaturesKHR bufferDeviceAddressFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR };
     VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructureFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
     VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
     VkPhysicalDeviceHostImageCopyFeaturesEXT hostImageCopyFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT };
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomicFloatFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
+    VkPhysicalDeviceShaderFloat16Int8Features float16int8Features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES };
+    VkPhysicalDevice8BitStorageFeatures storage8Features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES };
+    VkPhysicalDevice16BitStorageFeatures storage16Features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
+
+    CHAIN(supported, shaderDrawParameterFeatures);
 
     if (state.extensions.foveation) {
       CHAIN(supported, fragmentDensityMapFeatures);
@@ -3283,14 +3358,26 @@ bool gpu_init(gpu_config* config) {
       CHAIN(supported, atomicFloatFeatures);
     }
 
+    if (state.extensions.float16Int8) {
+      CHAIN(supported, float16int8Features);
+    }
+
+    if (state.extensions.storage8) {
+      CHAIN(supported, storage8Features);
+    }
+
+    if (state.extensions.storage16) {
+      CHAIN(supported, storage16Features);
+    }
+
     vkGetPhysicalDeviceFeatures2(state.adapter, &supported);
 
     VkPhysicalDeviceFeatures2 enabled = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
 
-    enabled.features.fullDrawIndexUint32 = true;
     enabled.features.imageCubeArray = true;
     enabled.features.independentBlend = true;
     enabled.features.sampleRateShading = true;
+    enabled.features.fullDrawIndexUint32 = supported.features.fullDrawIndexUint32;
     enabled.features.samplerAnisotropy = supported.features.samplerAnisotropy;
     enabled.features.multiDrawIndirect = supported.features.multiDrawIndirect;
     enabled.features.shaderClipDistance = supported.features.shaderClipDistance;
@@ -3308,14 +3395,15 @@ bool gpu_init(gpu_config* config) {
     multiviewFeatures.multiview = true;
     CHAIN(enabled, multiviewFeatures);
 
-    shaderDrawParameterFeatures.shaderDrawParameters = true;
-    CHAIN(enabled, shaderDrawParameterFeatures);
-
     synchronization2Features.synchronization2 = true;
     CHAIN(enabled, synchronization2Features);
 
     timelineSemaphoreFeatures.timelineSemaphore = true;
     CHAIN(enabled, timelineSemaphoreFeatures);
+
+    if (shaderDrawParameterFeatures.shaderDrawParameters) {
+      CHAIN(enabled, shaderDrawParameterFeatures);
+    }
 
     if (state.extensions.dynamicRendering) {
       dynamicRenderingFeatures.dynamicRendering = true;
@@ -3327,9 +3415,13 @@ bool gpu_init(gpu_config* config) {
       CHAIN(enabled, scalarBlockLayoutFeatures);
     }
 
-    if (state.extensions.foveation) {
-      // Note: vkGetPhysicalDeviceFeatures2 writes all supported features to fragmentDensityMapFeatures
+    if (state.extensions.foveation && fragmentDensityMapFeatures.fragmentDensityMapNonSubsampledImages) {
       CHAIN(enabled, fragmentDensityMapFeatures);
+    }
+
+    if (state.extensions.foveationOffset) {
+      fragmentDensityMapOffsetFeatures.fragmentDensityMapOffset = true;
+      CHAIN(enabled, fragmentDensityMapOffsetFeatures);
     }
 
     if (state.extensions.pipelineCacheControl) {
@@ -3361,14 +3453,27 @@ bool gpu_init(gpu_config* config) {
       CHAIN(enabled, atomicFloatFeatures);
     }
 
+    if (state.extensions.float16Int8) {
+      CHAIN(enabled, float16int8Features);
+    }
+
+    if (state.extensions.storage8) {
+      CHAIN(enabled, storage8Features);
+    }
+
+    if (state.extensions.storage16) {
+      CHAIN(enabled, storage16Features);
+    }
+
     if (config->features) {
       config->features->textureBC = enabled.features.textureCompressionBC;
       config->features->textureASTC = enabled.features.textureCompressionASTC_LDR;
       config->features->wireframe = enabled.features.fillModeNonSolid;
       config->features->depthClamp = enabled.features.depthClamp;
       config->features->depthResolve = state.extensions.depthResolve;
-      config->features->foveation = state.extensions.foveation;
+      config->features->foveation = state.extensions.foveation && fragmentDensityMapFeatures.fragmentDensityMapNonSubsampledImages;
       config->features->rayQuery = state.extensions.rayQuery && state.extensions.accelerationStructure;
+      config->features->shaderDrawParameters = shaderDrawParameterFeatures.shaderDrawParameters;
       config->features->indirectDrawFirstInstance = enabled.features.drawIndirectFirstInstance;
       config->features->packedBuffers = state.extensions.scalarBlockLayout;
       config->features->shaderDebug = state.extensions.shaderDebug;
@@ -3381,8 +3486,10 @@ bool gpu_init(gpu_config* config) {
       config->features->subgroupQuad = subgroupProperties.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT;
       config->features->float32AtomicAdd = atomicFloatFeatures.shaderBufferFloat32AtomicAdd && atomicFloatFeatures.shaderImageFloat32AtomicAdd;
       config->features->float64 = enabled.features.shaderFloat64;
+      config->features->float16 = float16int8Features.shaderFloat16 && storage16Features.storageBuffer16BitAccess;
       config->features->int64 = enabled.features.shaderInt64;
-      config->features->int16 = enabled.features.shaderInt16;
+      config->features->int16 = enabled.features.shaderInt16 && storage16Features.storageBuffer16BitAccess;
+      config->features->int8 = float16int8Features.shaderInt8 && storage8Features.storageBuffer8BitAccess;
 
       // Formats
       for (uint32_t i = 0; i < GPU_FORMAT_COUNT; i++) {
@@ -3563,6 +3670,11 @@ bool gpu_init(gpu_config* config) {
     uint32_t allocatorCount = GPU_MEMORY_TEXTURE_COLOR;
 
     for (uint32_t i = GPU_MEMORY_TEXTURE_COLOR; i < COUNTOF(imageFlags); i++) {
+      if (i == GPU_MEMORY_TEXTURE_HOST_COLOR && !state.extensions.hostImageCopy) {
+        state.allocatorLookup[i] = 0xff;
+        continue;
+      }
+
       VkFormatProperties formatProperties;
       vkGetPhysicalDeviceFormatProperties(state.adapter, imageFlags[i].format, &formatProperties);
       if (formatProperties.optimalTilingFeatures == 0) {
@@ -3593,6 +3705,19 @@ bool gpu_init(gpu_config* config) {
           memoryFlags = memoryTypes[j].propertyFlags;
           memoryType = j;
           break;
+        }
+      }
+
+      // Disable host image copy if it can't use the same heap as regular color textures.  This is
+      // a heuristic to work around an issue where some drivers will tell you to allocate host image
+      // copy textures from the special 256MB heap, which will quickly OOM.
+      if (i == GPU_MEMORY_TEXTURE_HOST_COLOR) {
+        uint32_t hostImageCopyHeap = memoryTypes[memoryType].heapIndex;
+        uint32_t colorHeap = state.allocators[state.allocatorLookup[GPU_MEMORY_TEXTURE_COLOR]].heapIndex;
+        if (hostImageCopyHeap != colorHeap) {
+          state.extensions.hostImageCopy = false;
+          state.allocatorLookup[i] = 0xff;
+          continue;
         }
       }
 
@@ -3652,6 +3777,32 @@ bool gpu_init(gpu_config* config) {
   }
 
   VK(vkCreatePipelineCache(state.device, &cacheInfo, NULL, &state.pipelineCache), "vkCreatePipelineCache") goto fail;
+
+  // Calibrated timestamps
+
+  if (state.extensions.calibratedTimestamps) {
+    VkCalibratedTimestampInfoKHR domains[2] = {
+      {
+        .sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR,
+        .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR
+      },
+      {
+        .sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR,
+#ifdef _WIN32
+        .timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR
+#else
+        .timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR
+#endif
+      }
+    };
+
+    uint64_t timestamps[2];
+    uint64_t deviation;
+
+    if (vkGetCalibratedTimestampsKHR(state.device, COUNTOF(domains), domains, timestamps, &deviation) == VK_SUCCESS) {
+      config->device->timestampOffset = timestamps[1] * 1e-9 - timestamps[0] * config->device->timestampScale;
+    }
+  }
 
   mtx_init(&state.morgue.lock, mtx_plain);
 
@@ -4253,20 +4404,26 @@ static VkBufferUsageFlags getBufferUsage(gpu_buffer_type type) {
   }
 }
 
-static bool transitionAttachment(gpu_texture* texture, bool begin, bool resolve, bool discard, VkImageMemoryBarrier2KHR* barrier) {
-  if (!texture || texture->layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL_KHR) {
+static bool transitionAttachment(gpu_texture* texture, bool begin, bool resolve, bool discard, bool readonly, VkImageMemoryBarrier2KHR* barrier) {
+  if (!texture || (texture->layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL_KHR && !readonly)) {
     return false;
   }
 
   bool depth = texture->aspect != VK_IMAGE_ASPECT_COLOR_BIT;
 
   VkPipelineStageFlags2 stage = (depth && !resolve) ?
-    (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR ) :
+    (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR) :
     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
 
   VkAccessFlags2 access = (depth && !resolve) ?
-    (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR) :
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR :
     (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
+
+  if (depth && !readonly) {
+    access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR;
+  }
+
+  VkImageLayout layout = readonly ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL_KHR;
 
   if (begin) {
     *barrier = (VkImageMemoryBarrier2KHR) {
@@ -4276,7 +4433,7 @@ static bool transitionAttachment(gpu_texture* texture, bool begin, bool resolve,
       .dstStageMask = stage,
       .dstAccessMask = access,
       .oldLayout = discard || resolve ? VK_IMAGE_LAYOUT_UNDEFINED : texture->layout,
-      .newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL_KHR,
+      .newLayout = layout,
       .image = texture->handle,
       .subresourceRange.aspectMask = texture->aspect,
       .subresourceRange.baseMipLevel = texture->baseLevel,
@@ -4290,7 +4447,7 @@ static bool transitionAttachment(gpu_texture* texture, bool begin, bool resolve,
       .srcAccessMask = access,
       .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR,
       .dstAccessMask = VK_ACCESS_2_NONE_KHR,
-      .oldLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL_KHR,
+      .oldLayout = layout,
       .newLayout = texture->layout,
       .image = texture->handle,
       .subresourceRange.aspectMask = texture->aspect,
@@ -4369,9 +4526,17 @@ static VkFormat convertFormat(gpu_texture_format format, int colorspace) {
 
 static VkFormat convertAttributeType(gpu_attribute_type type) {
   static const VkFormat types[] = {
+    [GPU_TYPE_I8] = VK_FORMAT_R8_SINT,
+    [GPU_TYPE_I8x2] = VK_FORMAT_R8G8_SINT,
     [GPU_TYPE_I8x4] = VK_FORMAT_R8G8B8A8_SINT,
+    [GPU_TYPE_U8] = VK_FORMAT_R8_UINT,
+    [GPU_TYPE_U8x2] = VK_FORMAT_R8G8_UINT,
     [GPU_TYPE_U8x4] = VK_FORMAT_R8G8B8A8_UINT,
+    [GPU_TYPE_SN8] = VK_FORMAT_R8_SNORM,
+    [GPU_TYPE_SN8x2] = VK_FORMAT_R8G8_SNORM,
     [GPU_TYPE_SN8x4] = VK_FORMAT_R8G8B8A8_SNORM,
+    [GPU_TYPE_UN8] = VK_FORMAT_R8_UNORM,
+    [GPU_TYPE_UN8x2] = VK_FORMAT_R8G8_UNORM,
     [GPU_TYPE_UN8x4] = VK_FORMAT_R8G8B8A8_UNORM,
     [GPU_TYPE_SN10x3] = VK_FORMAT_A2B10G10R10_SNORM_PACK32,
     [GPU_TYPE_UN10x3] = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
@@ -4381,8 +4546,10 @@ static VkFormat convertAttributeType(gpu_attribute_type type) {
     [GPU_TYPE_U16] = VK_FORMAT_R16_UINT,
     [GPU_TYPE_U16x2] = VK_FORMAT_R16G16_UINT,
     [GPU_TYPE_U16x4] = VK_FORMAT_R16G16B16A16_UINT,
+    [GPU_TYPE_SN16] = VK_FORMAT_R16_SNORM,
     [GPU_TYPE_SN16x2] = VK_FORMAT_R16G16_SNORM,
     [GPU_TYPE_SN16x4] = VK_FORMAT_R16G16B16A16_SNORM,
+    [GPU_TYPE_UN16] = VK_FORMAT_R16_UNORM,
     [GPU_TYPE_UN16x2] = VK_FORMAT_R16G16_UNORM,
     [GPU_TYPE_UN16x4] = VK_FORMAT_R16G16B16A16_UNORM,
     [GPU_TYPE_I32] = VK_FORMAT_R32_SINT,
@@ -4393,6 +4560,7 @@ static VkFormat convertAttributeType(gpu_attribute_type type) {
     [GPU_TYPE_U32x2] = VK_FORMAT_R32G32_UINT,
     [GPU_TYPE_U32x3] = VK_FORMAT_R32G32B32_UINT,
     [GPU_TYPE_U32x4] = VK_FORMAT_R32G32B32A32_UINT,
+    [GPU_TYPE_F16] = VK_FORMAT_R16_SFLOAT,
     [GPU_TYPE_F16x2] = VK_FORMAT_R16G16_SFLOAT,
     [GPU_TYPE_F16x4] = VK_FORMAT_R16G16B16A16_SFLOAT,
     [GPU_TYPE_F32] = VK_FORMAT_R32_SFLOAT,

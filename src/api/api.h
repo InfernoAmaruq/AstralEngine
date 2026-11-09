@@ -45,11 +45,13 @@ extern StringEntry lovrEventType[];
 extern StringEntry lovrFileAction[];
 extern StringEntry lovrFilterMode[];
 extern StringEntry lovrFoveationLevel[];
+extern StringEntry lovrHandPose[];
 extern StringEntry lovrHeadsetDriver[];
 extern StringEntry lovrHorizontalAlign[];
 extern StringEntry lovrJointType[];
 extern StringEntry lovrKeyboardKey[];
 extern StringEntry lovrLayerType[];
+extern StringEntry lovrMaterialTexture[];
 extern StringEntry lovrMeshStorage[];
 extern StringEntry lovrModelDrawMode[];
 extern StringEntry lovrMotorMode[];
@@ -64,6 +66,7 @@ extern StringEntry lovrSampleFormat[];
 extern StringEntry lovrShaderStage[];
 extern StringEntry lovrShaderType[];
 extern StringEntry lovrShapeType[];
+extern StringEntry lovrSide[];
 extern StringEntry lovrSmoothMode[];
 extern StringEntry lovrStackType[];
 extern StringEntry lovrStencilAction[];
@@ -118,7 +121,8 @@ typedef struct {
 #define luax_checkfloat(L, i) (float) luaL_checknumber(L, i)
 #define luax_optfloat(L, i, x) (float) luaL_optnumber(L, i, x)
 #define luax_tofloat(L, i) (float) lua_tonumber(L, i)
-#define luax_assert(L, c) if (!(c)) { lua_pushstring(L, lovrGetError()); lua_error(L); }
+#define luax_throw(L) lua_pushstring(L, lovrGetError()), lua_error(L)
+#define luax_assert(L, c) if (!(c)) { luax_throw(L); }
 #define luax_pushnilerror(L) lua_pushnil(L), lua_pushstring(L, lovrGetError()), 2
 
 void luax_preload(lua_State* L);
@@ -217,6 +221,6 @@ struct Shape* luax_newterrainshape(lua_State* L, int index);
 
 #ifndef LOVR_DISABLE_TASK
 #include "task/task.h"
-int luax_yieldpoll(lua_State* L, fn_task* poll, fn_task* block, fn_continuation* continuation, void* context);
+int luax_yieldpoll(lua_State* L, fn_poll* poll, fn_task* block, fn_continuation* continuation, void* context);
 int luax_yieldjob(lua_State* L, fn_task* fn, fn_continuation* continuation, void* context, uint32_t count);
 #endif

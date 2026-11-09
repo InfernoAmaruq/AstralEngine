@@ -12,7 +12,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(ASTRAL_BUILD_DLL ON)
 set(ASTRAL_RUNTIME_DIR "${CMAKE_BINARY_DIR}")
 
-# Options
+# Modules
 option(LOVR_ENABLE_AUDIO "Enable the audio module" ON)
 option(LOVR_ENABLE_DATA "Enable the data module" ON)
 option(LOVR_ENABLE_EVENT "Enable the event module" ON)
@@ -27,6 +27,7 @@ option(LOVR_ENABLE_THREAD "Enable the thread module" ON)
 option(LOVR_ENABLE_TIMER "Enable the timer module" ON)
 option(LOVR_ENABLE_CONTROLLER "Enables the controller input. Packages GLFW" ON)
 
+# Lua Polyfills
 option(LOVR_ENABLE_UTF8 "Enable the utf8 module" ON)
 
 option(LOVR_USE_GLFW "Use GLFW for desktop windows." ON)
@@ -40,36 +41,52 @@ option(LOVR_SANITIZE "Enable Address Sanitizer" OFF)
 option(LOVR_PROFILE "Enable Tracy integration" OFF)
 
 option(LOVR_SYSTEM_GLFW "Use the system-provided glfw" OFF)
+option(LOVR_USE_TINCTURE "Use tincture to compile shaders" OFF)
+
 option(LOVR_SYSTEM_OPENXR "Use the system-provided OpenXR" OFF)
 
+# Debugging
+option(LOVR_SANITIZE "Enable Address Sanitizer" OFF)
+option(LOVR_PROFILE "Enable Tracy integration" OFF)
+
+# Packaging
 option(LOVR_BUILD_EXE "Build an executable (or an apk on Android)" ON)
 option(LOVR_BUILD_SHARED "Build a shared library (takes precedence over LOVR_BUILD_EXE)" OFF)
 option(LOVR_BUILD_BUNDLE "On macOS, build a .app bundle instead of a raw program" OFF)
 option(LOVR_BUILD_WITH_SYMBOLS "Build with C function symbols exposed" ON)
 
+set(LOVR_PROJECT "${PROJECT_SOURCE_DIR}/etc/nogame" CACHE STRING "The project folder to fuse to the build")
+
 # Setup
 if(EMSCRIPTEN)
   string(CONCAT EMSCRIPTEN_LINKER_FLAGS
     "-Os "
+    "-flto "
     "-sJSPI=1 "
     "-sASYNCIFY_IGNORE_INDIRECT=1 "
     "-sFORCE_FILESYSTEM=1 "
+    "-sSTACK_SIZE=2MB "
     "-sINITIAL_MEMORY=1677721600 "
-    "-sMIN_FIREFOX_VERSION=149 "
-    "-sEXPORTED_FUNCTIONS=_main,_lovrTimerGetDelta,_lovrTimerGetTime,_lovrGraphicsGetWindowTexture,_lovrGraphicsGetWindowPass,_lovrPassSetViewMatrix,_lovrPassSetProjection "
+    "-sMIN_FIREFOX_VERSION=152 "
+    "-sEXPORTED_FUNCTIONS=_main,_lovrTextureCreate,_lovrTextureDestroy,"
+    "_lovrPassCreate,_lovrPassDestroy,_lovrPassSetCanvas,_lovrPassSetClear,_lovrPassSetViewMatrix,_lovrPassSetProjection,"
+    "_lovrGraphicsGetBackgroundColor,_lovrGraphicsGetFormatSupport "
     "-sEXPORTED_RUNTIME_METHODS=getValue,setValue "
     "--js-library \"${PROJECT_SOURCE_DIR}/src/lib/webgpu/webgpu.js\" "
     "--js-library \"${PROJECT_SOURCE_DIR}/src/modules/headset/headset.js\" "
     "--shell-file \"${PROJECT_SOURCE_DIR}/etc/lovr.html\""
   )
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Os -sSUPPORT_LONGJMP=wasm -fno-exceptions")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Os -sSUPPORT_LONGJMP=wasm -fno-exceptions")
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -sSUPPORT_LONGJMP=wasm -fno-exceptions -flto")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -sSUPPORT_LONGJMP=wasm -fno-exceptions -flto")
+  set(CMAKE_C_FLAGS_RELEASE "-Oz -DNDEBUG")
+  set(CMAKE_CXX_FLAGS_RELEASE "-Oz -DNDEBUG")
   if(LOVR_ENABLE_THREAD)
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -pthread")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
   endif()
   set(CMAKE_EXECUTABLE_SUFFIX ".html")
   set(LOVR_USE_WEBGPU ON)
+  set(LOVR_USE_TINCTURE ON)
   set(LOVR_USE_VULKAN OFF)
   set(LOVR_USE_STEAM_AUDIO OFF)
 elseif(MSVC)
@@ -77,7 +94,6 @@ elseif(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL" CACHE STRING "" FORCE)
 elseif(ANDROID)
   find_package(Java REQUIRED)
-  set(LOVR_USE_SIMULATOR OFF)
   if(LOVR_BUILD_EXE)
     set(LOVR_BUILD_SHARED ON)
   endif()
@@ -85,6 +101,8 @@ elseif(UNIX)
   find_package(PkgConfig)
   if(NOT APPLE)
     set(CMAKE_SKIP_RPATH OFF)
+    set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -s")
+    set(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} -s")
   endif()
 endif()
 
@@ -165,7 +183,11 @@ else()
     file(WRITE deps/lua/luaconf.h "${LUACONF_CONTENT}")
 
     list(TRANSFORM LUA_SRC PREPEND deps/lua/)
-    add_library(lua SHARED ${LUA_SRC})
+    if(EMSCRIPTEN)
+      add_library(lua STATIC ${LUA_SRC})
+    else()
+      add_library(lua SHARED ${LUA_SRC})
+    endif()
     target_include_directories(lua INTERFACE deps/lua)
     if(MSVC)
       target_compile_definitions(lua PRIVATE LUA_BUILD_AS_DLL)
@@ -181,7 +203,9 @@ endif()
 
 # MSDF
 if(LOVR_ENABLE_DATA)
-  set(BUILD_SHARED_LIBS ON)
+  if(NOT EMSCRIPTEN)
+    set(BUILD_SHARED_LIBS ON)
+  endif()
   set(MSDFGEN_CORE_ONLY ON CACHE BOOL "")
   set(MSDFGEN_BUILD_STANDALONE OFF CACHE BOOL "")
   set(MSDFGEN_USE_VCPKG OFF CACHE BOOL "")
@@ -196,8 +220,9 @@ endif()
 # Jolt
 if(LOVR_ENABLE_PHYSICS)
   set(BUILD_SHARED_LIBS OFF)
-  set(JPH_BUILD_SHARED ON CACHE BOOL "")
+  set(JOLT_PHYSICS_ROOT "${PROJECT_SOURCE_DIR}/deps/jolt")
   set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "")
+  set(DEBUG_RENDERER_IN_DISTRIBUTION OFF CACHE BOOL "")
   set(PROFILER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "")
   set(ENABLE_OBJECT_STREAM OFF CACHE BOOL "")
   set(USE_AVX OFF CACHE BOOL "")
@@ -225,6 +250,7 @@ if(LOVR_USE_STEAM_AUDIO AND LOVR_ENABLE_AUDIO)
   set(STEAMAUDIO_ENABLE_FFTS OFF CACHE BOOL "")
   set(STEAMAUDIO_ENABLE_RADEONRAYS OFF CACHE BOOL "")
   set(STEAMAUDIO_ENABLE_TRUEAUDIONEXT OFF CACHE BOOL "")
+  set(ZLIB_BUILD_TESTING OFF CACHE BOOL "")
   add_subdirectory(deps/phonon/core phonon)
   set(LOVR_PHONON phonon)
   set(BUILD_SHARED_LIBS OFF)
@@ -233,10 +259,7 @@ endif()
 # glslang
 if(LOVR_USE_GLSLANG)
   set(ENABLE_HLSL OFF CACHE BOOL "")
-  set(ENABLE_SPVREMAPPER OFF CACHE BOOL "")
-  set(ENABLE_GLSLANG_INSTALL OFF CACHE BOOL "")
   set(ENABLE_OPT OFF CACHE BOOL "")
-  set(ENABLE_CTEST OFF CACHE BOOL "")
   set(BUILD_EXTERNAL OFF CACHE BOOL "")
   set(BUILD_SHARED_LIBS OFF)
   if(NOT EMSCRIPTEN)
@@ -246,10 +269,18 @@ if(LOVR_USE_GLSLANG)
   endif()
   add_subdirectory(deps/glslang glslang)
   target_include_directories(glslang INTERFACE deps/glslang/glslang/Include deps/glslang/glslang/Public)
+  set_target_properties(glslang PROPERTIES CXX_VISIBILITY_PRESET "hidden")
   if(TARGET glslang-standalone)
     set_target_properties(glslang-standalone PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/glslang/glslang")
   endif()
   set(LOVR_GLSLANG glslang glslang-default-resource-limits)
+endif()
+
+# tincture
+if(LOVR_USE_TINCTURE)
+  add_subdirectory(deps/tincture tincture)
+  list(APPEND LOVR_INCLUDES deps/tincture)
+  set(LOVR_TINCTURE tincture)
 endif()
 
 # OpenXR
@@ -333,6 +364,7 @@ target_link_libraries(${ASTRAL_TARGET}
   ${LOVR_JOLT}
   ${LOVR_PHONON}
   ${LOVR_GLSLANG}
+  ${LOVR_TINCTURE}
   ${LOVR_OPENXR}
   ${LOVR_PTHREADS}
   ${EMSCRIPTEN_LINKER_FLAGS}
@@ -380,6 +412,7 @@ endif()
 
 if(LOVR_ENABLE_DATA)
   target_sources(${ASTRAL_TARGET} PRIVATE
+    src/modules/data/data.c
     src/modules/data/blob.c
     src/modules/data/image.c
     src/modules/data/modelData.c
@@ -396,6 +429,7 @@ if(LOVR_ENABLE_DATA)
     src/api/l_data_rasterizer.c
     src/api/l_data_sound.c
     src/lib/minimp3/minimp3.c
+    src/lib/sdefl/sdefl.c
     src/lib/stb/stb_image.c
     src/lib/stb/stb_truetype.c
     src/lib/stb/stb_vorbis.c
@@ -624,7 +658,7 @@ if(NOT EMSCRIPTEN)
       endif()
       set_target_properties(${PLUGIN_TARGETS} PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/plugins/${PLUGIN}")
       foreach(PLUGIN_TARGET ${PLUGIN_TARGETS})
-        target_include_directories(${PLUGIN_TARGET} PRIVATE ${LOVR_LUA_INCLUDE})
+        target_include_directories(${PLUGIN_TARGET} BEFORE PRIVATE ${LOVR_LUA_INCLUDE})
         target_link_directories(${PLUGIN_TARGET} PRIVATE ${LOVR_LUA_LIB_DIR})
         target_link_libraries(${PLUGIN_TARGET} ${LOVR_LUA})
       endforeach()
@@ -635,6 +669,7 @@ endif()
 
 # Resources
 file(GLOB LOVR_RESOURCES "etc/*.ttf" "etc/*.lua" "etc/shaders/*.glsl" "src/api/l_math.lua")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LOVR_RESOURCES})
 foreach(path ${LOVR_RESOURCES})
 
   # Turn the absolute path into a C variable like etc_boot_lua
@@ -652,6 +687,18 @@ foreach(path ${LOVR_RESOURCES})
   file(WRITE ${output} "const unsigned char ${identifier}[] = {${data}};\nconst unsigned int ${identifier}_len = sizeof(${identifier});\n")
 endforeach()
 
+if(NOT ANDROID)
+  add_custom_command(TARGET lovr POST_BUILD
+    WORKING_DIRECTORY "${LOVR_PROJECT}"
+    COMMAND ${CMAKE_COMMAND} -E tar c "${PROJECT_BINARY_DIR}/project.lovr" --format=zip .
+  )
+  if(APPLE AND LOVR_BUILD_BUNDLE)
+    add_custom_command(TARGET lovr POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy project.lovr lovr.app/Contents/Resources)
+  elseif(NOT EMSCRIPTEN)
+    add_custom_command(TARGET lovr POST_BUILD COMMAND ${CMAKE_COMMAND} -E cat project.lovr >> "$<TARGET_FILE:lovr>")
+  endif()
+endif()
+
 if(LOVR_VERSION_HASH)
   target_compile_definitions(${ASTRAL_TARGET} PRIVATE LOVR_VERSION_HASH=${LOVR_VERSION_HASH})
 endif()
@@ -667,6 +714,11 @@ function(move_resource)
     COMMAND ${CMAKE_COMMAND} -E copy ${SRC} $<TARGET_FILE_DIR:${ASTRAL_TARGET}>/${ARGV0}
   )
 endfunction()
+
+# Warnings
+if(NOT MSVC)
+  target_compile_options(lovr PRIVATE -Werror -Wreturn-type)
+endif()
 
 # Platforms
 if(WIN32)
@@ -850,7 +902,6 @@ elseif(ANDROID)
   if(LOVR_BUILD_EXE)
     set(ANDROID_JAR "${ANDROID_SDK}/platforms/${ANDROID_PLATFORM}/android.jar")
     set(ANDROID_TOOLS "${ANDROID_SDK}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}")
-    set(ANDROID_ASSETS "${PROJECT_SOURCE_DIR}/etc/nogame" CACHE STRING "The project folder to include in the APK")
 
     if(LOVR_USE_OPENXR)
     add_custom_command(TARGET move_files POST_BUILD
@@ -888,7 +939,7 @@ elseif(ANDROID)
         -M AndroidManifest.xml
         -I ${ANDROID_JAR}
         -F lovr.unaligned.apk
-        -A ${ANDROID_ASSETS}
+        -A "${LOVR_PROJECT}"
         raw
       COMMAND ${ANDROID_TOOLS}/zipalign -f -p 4 lovr.unaligned.apk lovr.unsigned.apk
       COMMAND ${ANDROID_TOOLS}/apksigner
@@ -978,7 +1029,7 @@ elseif(UNIX)
   if(LOVR_BUILD_BUNDLE)
     move_resource("lovr.desktop")
     move_resource("AppRun")
-    move_resource("logo.svg")
+    move_resource("lovr.png")
   endif()
 endif()
 

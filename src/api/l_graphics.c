@@ -51,7 +51,7 @@ StringEntry lovrBlendFactor[] = {
   { 0 }
 };
 
-StringEntry lovrBufferLayout[] = {
+StringEntry lovrDataLayout[] = {
   [LAYOUT_PACKED] = ENTRY("packed"),
   [LAYOUT_STD140] = ENTRY("std140"),
   [LAYOUT_STD430] = ENTRY("std430"),
@@ -101,9 +101,17 @@ StringEntry lovrDrawStyle[] = {
 };
 
 StringEntry lovrDataType[] = {
+  [TYPE_I8] = ENTRY("i8"),
+  [TYPE_I8x2] = ENTRY("i8x2"),
   [TYPE_I8x4] = ENTRY("i8x4"),
+  [TYPE_U8] = ENTRY("u8"),
+  [TYPE_U8x2] = ENTRY("u8x2"),
   [TYPE_U8x4] = ENTRY("u8x4"),
+  [TYPE_SN8] = ENTRY("sn8"),
+  [TYPE_SN8x2] = ENTRY("sn8x2"),
   [TYPE_SN8x4] = ENTRY("sn8x4"),
+  [TYPE_UN8] = ENTRY("un8"),
+  [TYPE_UN8x2] = ENTRY("un8x2"),
   [TYPE_UN8x4] = ENTRY("un8x4"),
   [TYPE_SN10x3] = ENTRY("sn10x3"),
   [TYPE_UN10x3] = ENTRY("un10x3"),
@@ -113,8 +121,10 @@ StringEntry lovrDataType[] = {
   [TYPE_U16] = ENTRY("u16"),
   [TYPE_U16x2] = ENTRY("u16x2"),
   [TYPE_U16x4] = ENTRY("u16x4"),
+  [TYPE_SN16] = ENTRY("sn16"),
   [TYPE_SN16x2] = ENTRY("sn16x2"),
   [TYPE_SN16x4] = ENTRY("sn16x4"),
+  [TYPE_UN16] = ENTRY("un16"),
   [TYPE_UN16x2] = ENTRY("un16x2"),
   [TYPE_UN16x4] = ENTRY("un16x4"),
   [TYPE_I32] = ENTRY("i32"),
@@ -125,6 +135,7 @@ StringEntry lovrDataType[] = {
   [TYPE_U32x2] = ENTRY("u32x2"),
   [TYPE_U32x3] = ENTRY("u32x3"),
   [TYPE_U32x4] = ENTRY("u32x4"),
+  [TYPE_F16] = ENTRY("f16"),
   [TYPE_F16x2] = ENTRY("f16x2"),
   [TYPE_F16x4] = ENTRY("f16x4"),
   [TYPE_F32] = ENTRY("f32"),
@@ -152,15 +163,20 @@ StringEntry lovrHorizontalAlign[] = {
   { 0 }
 };
 
-StringEntry lovrMeshStorage[] = {
-  [MESH_CPU] = ENTRY("cpu"),
-  [MESH_GPU] = ENTRY("gpu"),
+StringEntry lovrMaterialTexture[] = {
+  [TEXTURE_COLOR] = ENTRY("color"),
+  [TEXTURE_GLOW] = ENTRY("glow"),
+  [TEXTURE_METALNESS] = ENTRY("metalness"),
+  [TEXTURE_ROUGHNESS] = ENTRY("roughness"),
+  [TEXTURE_CLEARCOAT] = ENTRY("clearcoat"),
+  [TEXTURE_OCCLUSION] = ENTRY("occlusion"),
+  [TEXTURE_NORMAL] = ENTRY("normal"),
   { 0 }
 };
 
-StringEntry lovrOriginType[] = {
-  [ORIGIN_ROOT] = ENTRY("root"),
-  [ORIGIN_PARENT] = ENTRY("parent"),
+StringEntry lovrMeshStorage[] = {
+  [MESH_CPU] = ENTRY("cpu"),
+  [MESH_GPU] = ENTRY("gpu"),
   { 0 }
 };
 
@@ -418,6 +434,7 @@ static int l_lovrGraphicsInitialize(lua_State* L) {
     .vsync = false,
     .stencil = false,
     .antialias = true,
+    .lowPower = false,
     .hdr = false
   };
 
@@ -441,6 +458,10 @@ static int l_lovrGraphicsInitialize(lua_State* L) {
 
       lua_getfield(L, -1, "antialias");
       config.antialias = lua_toboolean(L, -1);
+      lua_pop(L, 1);
+
+      lua_getfield(L, -1, "lowpower");
+      config.lowPower = lua_toboolean(L, -1);
       lua_pop(L, 1);
 
       lua_getfield(L, -1, "hdr");
@@ -496,6 +517,61 @@ static int l_lovrGraphicsSetTimingEnabled(lua_State* L) {
   bool enable = lua_toboolean(L, 1);
   lovrGraphicsSetTimingEnabled(enable);
   return 0;
+}
+
+static bool luax_pollreadback(void** context, bool* ready) {
+  *ready = lovrReadbackPoll(*context);
+  return true;
+}
+
+static bool luax_waitreadback(void** context) {
+  return lovrReadbackWait(*context);
+}
+
+static int luax_pushtiming(lua_State* L, bool success, void* readback) {
+  if (success) {
+    Pass** passes;
+    Timing* timing;
+    uint32_t count;
+
+    if (!lovrReadbackGetTimestamps(readback, &passes, &timing, &count)) {
+      lovrRelease(readback, lovrReadbackDestroy);
+      return luax_throw(L);
+    }
+
+    lua_createtable(L, 0, (int) count);
+    for (uint32_t i = 0; i < count; i++) {
+      luax_pushtype(L, Pass, passes[i]);
+
+      lua_createtable(L, 0, 4);
+      lua_pushnumber(L, timing[i].duration), lua_setfield(L, -2, "duration");
+      lua_pushnumber(L, timing[i].submit), lua_setfield(L, -2, "submit");
+
+      if (timing[i].start != 0.) {
+        lua_pushnumber(L, timing[i].start), lua_setfield(L, -2, "start");
+        lua_pushnumber(L, timing[i].finish), lua_setfield(L, -2, "finish");
+      }
+
+      lua_settable(L, -3);
+    }
+
+    lovrRelease(readback, lovrReadbackDestroy);
+    return 1;
+  } else {
+    lovrRelease(readback, lovrReadbackDestroy);
+    return 0;
+  }
+}
+
+static int l_lovrGraphicsGetTiming(lua_State* L) {
+  Readback* readback = lovrGraphicsGetTiming();
+  if (!readback) {
+    lua_pushnil(L);
+    return 1;
+  } else {
+    lovrRetain(readback);
+    return luax_yieldpoll(L, luax_pollreadback, luax_waitreadback, luax_pushtiming, readback);
+  }
 }
 
 static int l_lovrGraphicsSubmit(lua_State* L) {
@@ -562,11 +638,14 @@ static int l_lovrGraphicsGetFeatures(lua_State* L) {
   lua_pushboolean(L, features.depthClamp), lua_setfield(L, -2, "depthClamp");
   lua_pushboolean(L, features.depthResolve), lua_setfield(L, -2, "depthResolve");
   lua_pushboolean(L, features.raytracing), lua_setfield(L, -2, "raytracing");
+  lua_pushboolean(L, features.shaderDrawParameters), lua_setfield(L, -2, "shaderDrawParameters");
   lua_pushboolean(L, features.indirectDrawFirstInstance), lua_setfield(L, -2, "indirectDrawFirstInstance");
   lua_pushboolean(L, features.packedBuffers), lua_setfield(L, -2, "packedBuffers");
   lua_pushboolean(L, features.float64), lua_setfield(L, -2, "float64");
+  lua_pushboolean(L, features.float16), lua_setfield(L, -2, "float16");
   lua_pushboolean(L, features.int64), lua_setfield(L, -2, "int64");
   lua_pushboolean(L, features.int16), lua_setfield(L, -2, "int16");
+  lua_pushboolean(L, features.int8), lua_setfield(L, -2, "int8");
   return 1;
 }
 
@@ -723,7 +802,7 @@ static uint32_t luax_checkbufferformat(lua_State* L, int index, DataField* field
 
     lua_getfield(L, -1, "name");
     if (lua_isnil(L, -1)) lua_pop(L, 1), lua_rawgeti(L, -1, 1);
-    luax_check(L, lua_type(L, -1) == LUA_TSTRING, "Buffer fields must have a 'name' key");
+    luax_check(L, lua_isnil(L, -1) || lua_type(L, -1) == LUA_TSTRING, "Buffer field names must be strings");
     field->name = lua_tostring(L, -1);
     lua_pop(L, 1);
 
@@ -804,7 +883,7 @@ static int l_lovrGraphicsNewBuffer(lua_State* L) {
     }
 
     lua_getfield(L, 1, "layout");
-    layout = luax_checkenum(L, -1, BufferLayout, "packed");
+    layout = luax_checkenum(L, -1, DataLayout, "packed");
     lua_pop(L, 1);
 
     lua_getfield(L, 1, "stride");
@@ -882,6 +961,7 @@ if (info.format) {
 
   void* data;
   Buffer* buffer = lovrBufferCreate(&info, (blob || hasData) ? &data : NULL);
+  luax_assert(L, buffer);
 
   // Write data
   if (blob) {
@@ -922,6 +1002,13 @@ static bool luax_loadtexture(void** userdata) {
       } else { // TODO parallelize
         info->images[i] = lovrImageCreateFromFile(context->blobs[i]);
         lovrRelease(context->blobs[i], lovrBlobDestroy);
+
+        if (!info->images[i]) {
+          for (uint32_t j = 0; j < i; j++) {
+            lovrRelease(info->images[j], lovrImageDestroy);
+          }
+          return false;
+        }
       }
     }
 
@@ -1417,22 +1504,15 @@ static Texture* luax_opttexture(lua_State* L, int index) {
 }
 
 static int l_lovrGraphicsNewMaterial(lua_State* L) {
-  MaterialInfo info;
-  memset(&info, 0, sizeof(info));
-
-  luaL_checktype(L, 1, LUA_TTABLE);
-
-  lua_getfield(L, 1, "color");
-  luax_optcolor(L, -1, info.data.color);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "glow");
-  if (lua_isnil(L, -1)) {
-    memset(info.data.glow, 0, sizeof(info.data.glow));
-  } else {
-    luax_optcolor(L, -1, info.data.glow);
+  if (lua_isuserdata(L, 1)) {
+    Material* material = lovrMaterialCreate(luax_opttexture(L, 1));
+    luax_assert(L, material);
+    luax_pushtype(L, Material, material);
+    lovrRelease(material, lovrMaterialDestroy);
+    return 1;
+  } else if (!lua_istable(L, 1)) {
+    return luax_typeerror(L, 1, "Image, Texture, or table");
   }
-  lua_pop(L, 1);
 
   lua_getfield(L, 1, "uvShift");
   if (lua_type(L, -1) == LUA_TNUMBER) {
@@ -1533,6 +1613,114 @@ static int l_lovrGraphicsNewMaterial(lua_State* L) {
   luax_assert(L, material);
   luax_pushtype(L, Material, material);
   lovrRelease(material, lovrMaterialDestroy);
+
+  lua_getfield(L, 1, "color");
+  if (!lua_isnil(L, -1)) {
+    float color[4];
+    luax_optcolor(L, -1, color);
+    luax_assert(L, lovrMaterialSetColor(material, color));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, 1, "glow");
+  if (!lua_isnil(L, -1)) {
+    float glow[4];
+    luax_optcolor(L, -1, glow);
+    luax_assert(L, lovrMaterialSetGlow(material, glow));
+  }
+  lua_pop(L, 1);
+
+  float quad[4] = { 0.f, 0.f, 1.f, 1.f };
+
+  // Deprecated
+  lua_getfield(L, 1, "uvShift");
+  if (lua_type(L, -1) == LUA_TNUMBER) {
+    float shift = lua_tonumber(L, -1);
+    quad[0] = shift;
+    quad[1] = shift;
+  } else if (lua_type(L, -1) == LUA_TTABLE) {
+    lua_rawgeti(L, -1, 1);
+    lua_rawgeti(L, -2, 2);
+    quad[0] = luax_optfloat(L, -2, 0.f);
+    quad[1] = luax_optfloat(L, -1, 0.f);
+    lua_pop(L, 2);
+  }
+  lua_pop(L, 1);
+
+  // Deprecated
+  lua_getfield(L, 1, "uvScale");
+  if (lua_isnumber(L, -1)) {
+    float scale = lua_tonumber(L, -1);
+    quad[2] = scale;
+    quad[3] = scale;
+  } else if (lua_type(L, -1) == LUA_TTABLE) {
+    lua_rawgeti(L, -1, 1);
+    lua_rawgeti(L, -2, 2);
+    quad[2] = luax_optfloat(L, -2, 1.f);
+    quad[3] = luax_optfloat(L, -1, 1.f);
+    lua_pop(L, 2);
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, 1, "quad");
+  if (lua_istable(L, -1)) {
+    lua_rawgeti(L, -1, 1);
+    lua_rawgeti(L, -2, 2);
+    lua_rawgeti(L, -3, 3);
+    lua_rawgeti(L, -4, 4);
+    quad[0] = luax_optfloat(L, -4, 0.f);
+    quad[1] = luax_optfloat(L, -3, 0.f);
+    quad[2] = luax_optfloat(L, -2, 1.f);
+    quad[3] = luax_optfloat(L, -1, 1.f);
+    lua_pop(L, 4);
+  }
+  lua_pop(L, 1);
+
+  luax_assert(L, lovrMaterialSetQuad(material, quad));
+
+  lua_getfield(L, 1, "metalness");
+  if (!lua_isnil(L, -1)) luax_assert(L, lovrMaterialSetMetalness(material, luax_tofloat(L, -1)));
+  lua_pop(L, 1);
+
+  lua_getfield(L, 1, "roughness");
+  if (!lua_isnil(L, -1)) luax_assert(L, lovrMaterialSetRoughness(material, luax_tofloat(L, -1)));
+  lua_pop(L, 1);
+
+  lua_getfield(L, 1, "clearcoat");
+  if (!lua_isnil(L, -1)) luax_assert(L, lovrMaterialSetClearcoat(material, luax_tofloat(L, -1)));
+  lua_pop(L, 1);
+
+  lua_getfield(L, 1, "clearcoatRoughness");
+  if (!lua_isnil(L, -1)) luax_assert(L, lovrMaterialSetClearcoatRoughness(material, luax_tofloat(L, -1)));
+  lua_pop(L, 1);
+
+  lua_getfield(L, 1, "occlusionStrength");
+  if (!lua_isnil(L, -1)) luax_assert(L, lovrMaterialSetOcclusionStrength(material, luax_tofloat(L, -1)));
+  lua_pop(L, 1);
+
+  lua_getfield(L, 1, "normalScale");
+  if (!lua_isnil(L, -1)) luax_assert(L, lovrMaterialSetNormalScale(material, luax_tofloat(L, -1)));
+  lua_pop(L, 1);
+
+  lua_getfield(L, 1, "alphaCutoff");
+  if (!lua_isnil(L, -1)) luax_assert(L, lovrMaterialSetAlphaCutoff(material, luax_tofloat(L, -1)));
+  lua_pop(L, 1);
+
+  lua_getfield(L, 1, "doubleSided");
+  lovrMaterialSetDoubleSided(material, lua_toboolean(L, -1));
+  lua_pop(L, 1);
+
+  for (uint32_t i = 0; i < MAX_MATERIAL_TEXTURES; i++) {
+    if (i == 0) {
+      lua_pushliteral(L, "texture");
+    } else {
+      lua_pushfstring(L, "%sTexture", lovrMaterialTexture[i].string);
+    }
+    lua_gettable(L, 1);
+    if (!lua_isnil(L, -1)) luax_assert(L, lovrMaterialSetTexture(material, i, luax_opttexture(L, -1)));
+    lua_pop(L, 1);
+  }
+
   return 1;
 }
 
@@ -1559,6 +1747,7 @@ static int l_lovrGraphicsNewFont(lua_State* L) {
         size = luax_tofloat(L, 2);
       } else {
         atlas = luax_totype(L, 2, Image);
+        size = 0.f;
       }
 
       info.spread = luaL_optnumber(L, 3, info.spread);
@@ -1661,6 +1850,7 @@ static int l_lovrGraphicsNewMesh(lua_State* L) {
         hasData = true;
         break;
       }
+      /* fallthrough */
     default: return luax_typeerror(L, index, "number, table, Blob, or Buffer");
   }
 
@@ -1797,6 +1987,7 @@ static const luaL_Reg lovrGraphics[] = {
   { "isInitialized", l_lovrGraphicsIsInitialized },
   { "isTimingEnabled", l_lovrGraphicsIsTimingEnabled },
   { "setTimingEnabled", l_lovrGraphicsSetTimingEnabled },
+  { "getTiming", l_lovrGraphicsGetTiming },
   { "submit", l_lovrGraphicsSubmit },
   { "present", l_lovrGraphicsPresent },
   { "wait", l_lovrGraphicsWait },

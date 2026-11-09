@@ -60,8 +60,7 @@ static bool parseMtl(char* path, char* base, ModelDataIO* io, arr_image_t* image
       arr_push(materials, ((ModelMaterial) {
         .color = { 1.f, 1.f, 1.f, 1.f },
         .glow = { 0.f, 0.f, 0.f, 1.f },
-        .uvShift = { 0.f, 1.f },
-        .uvScale = { 1.f, 1.f },
+        .quad = { 0.f, 1.f, 1.f, 1.f },
         .metalness = 1.f,
         .roughness = 1.f,
         .clearcoat = 0.f,
@@ -278,11 +277,7 @@ bool lovrModelDataInitObj(ModelData** result, Blob* source, ModelDataIO* io) {
 
         ModelVertex vertex = {
           .position = { position[0], position[1], position[2] },
-#ifdef LOVR_WEBPU
-          .normal = { normal[0], normal[1], normal[2] },
-#else
           .normal = packNormal(normal),
-#endif
           .uv = { uv[0], uv[1] },
           .color = { 0xff, 0xff, 0xff, 0xff }
         };
@@ -364,7 +359,7 @@ bool lovrModelDataInitObj(ModelData** result, Blob* source, ModelDataIO* io) {
 
     float* bounds = meta->parts[i].bounds;
 
-    for (size_t j = group->start; j < group->start + group->count; j++) {
+    for (int j = group->start; j < group->start + group->count; j++) {
       ModelVertex* vertex = &vertices.data[indices.data[j]];
       bounds[0] = MIN(bounds[0], vertex->position.x);
       bounds[1] = MAX(bounds[1], vertex->position.x);

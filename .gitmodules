@@ -31,3 +31,6 @@
 [submodule "deps/luajit"]
 	path = deps/luajit
 	url = https://github.com/WohlSoft/LuaJIT.git
+[submodule "deps/jolt"]
+	path = deps/jolt
+	url = https://github.com/jrouwe/JoltPhysics

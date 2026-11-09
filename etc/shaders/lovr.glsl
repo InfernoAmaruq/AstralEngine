@@ -40,8 +40,7 @@ layout(set = 0, binding = 3) uniform sampler Sampler;
 struct MaterialData {
   vec4 color;
   vec4 glow;
-  vec2 uvShift;
-  vec2 uvScale;
+  vec4 quad;
   vec2 sdfRange;
   float metalness;
   float roughness;
@@ -556,16 +555,19 @@ void main() {
 
 #ifdef WEBGPU
   PointSize = 1.;
-  Position = lovrmain();
-  Position.y = -Position.y;
 #else
   PointSize = flag_pointSize;
+#endif
+
   Position = lovrmain();
+
+#ifdef WEBGPU
+  Position.y = -Position.y;
 #endif
 
   if (flag_uvTransform) {
-    UV *= Material.uvScale;
-    UV += Material.uvShift;
+    UV *= Material.quad.zw;
+    UV += Material.quad.xy;
   }
 }
 #endif

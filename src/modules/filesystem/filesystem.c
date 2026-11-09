@@ -9,12 +9,6 @@
 #include <stdlib.h>
 #include <time.h>
 
-#ifdef _WIN32
-#define SLASH '\\'
-#else
-#define SLASH '/'
-#endif
-
 #define FOREACH_ARCHIVE(a) for (Archive* a = state.archives; a; a = a->next)
 
 typedef struct {
@@ -46,16 +40,25 @@ typedef struct {
   uint64_t offset;
 } Handle;
 
+typedef struct Archive Archive;
+
+typedef struct {
+  bool (*open)(Archive* archive, const char* path, OpenMode mode, Handle* handle);
+  bool (*close)(Archive* archive, Handle* handle);
+  bool (*read)(Archive* archive, Handle* handle, uint8_t* data, size_t size, size_t* count);
+  bool (*write)(Archive* archive, Handle* handle, const uint8_t* data, size_t size, size_t* count);
+  bool (*seek)(Archive* archive, Handle* handle, uint64_t offset);
+  bool (*fsize)(Archive* archive, Handle* handle, uint64_t* size);
+  bool (*stat)(Archive* archive, const char* path, FileInfo* info, bool needTime);
+  bool (*remove)(Archive* archive, const char* path);
+  bool (*mkdir)(Archive* archive, const char* path);
+  void (*list)(Archive* archive, const char* path, fs_list_cb callback, void* context);
+} ArchiveInterface;
+
 struct Archive {
   atomic_uint ref;
   struct Archive* next;
-  bool (*open)(Archive* archive, const char* path, Handle* handle);
-  bool (*close)(Archive* archive, Handle* handle);
-  bool (*read)(Archive* archive, Handle* handle, uint8_t* data, size_t size, size_t* count);
-  bool (*seek)(Archive* archive, Handle* handle, uint64_t offset);
-  bool (*fsize)(Archive* archive, Handle* handle, uint64_t* size);
-  bool (*stat)(Archive* archive, const char* path, fs_info* info, bool needTime);
-  void (*list)(Archive* archive, const char* path, fs_list_cb callback, void* context);
+  ArchiveInterface* fn;
   char* path;
   char* mountpoint;
   size_t pathLength;
@@ -77,13 +80,15 @@ struct File {
 static atomic_uint ref;
 
 static struct {
+  Archive* root;
+  Archive* save;
   Archive* archives;
-  size_t savePathLength;
-  char savePath[1024];
-  char source[1024];
-  char* requirePath;
+  char source[LOVR_PATH_MAX];
   char identity[64];
+  char* requirePath;
 } state;
+
+// Helpers
 
 static bool checkfs(int result) {
   switch (result) {
@@ -103,6 +108,18 @@ static bool checkfs(int result) {
     case FS_IO: return lovrSetError("IO error");
     default: lovrUnreachable();
   }
+}
+
+static bool isSlash(char c) {
+  return c == '/' || c == '\\';
+}
+
+static bool isAbsolute(const char* path) {
+#ifdef _WIN32
+  return isSlash(path[0]) || (path[0] && path[1] == ':' && isSlash(path[2]));
+#else
+  return path[0] == '/';
+#endif
 }
 
 // Rejects any path component that would escape the virtual filesystem (./, ../, :, and \)
@@ -125,16 +142,6 @@ static bool valid(const char* path) {
   return true;
 }
 
-// Does not work with empty strings
-static bool concat(char* buffer, const char* p1, size_t length1, const char* p2, size_t length2) {
-  if (length1 + 1 + length2 >= LOVR_PATH_MAX) return lovrSetError("Path is too long");
-  memcpy(buffer + length1 + 1, p2, length2);
-  buffer[length1 + 1 + length2] = '\0';
-  memcpy(buffer, p1, length1);
-  buffer[length1] = '/';
-  return true;
-}
-
 // Buffer must be at least as big as path length
 static size_t normalize(const char* path, size_t length, char* buffer) {
   size_t i = 0;
@@ -154,10 +161,73 @@ static size_t normalize(const char* path, size_t length, char* buffer) {
 static bool sanitize(const char* path, char* buffer, size_t* length) {
   if (!valid(path)) return false;
   size_t pathLength = strlen(path);
-  if (pathLength >= *length) return lovrSetError("Path is too long");
+  lovrAssert(pathLength < *length, "Path is too long");
   *length = normalize(path, pathLength, buffer);
   return true;
 }
+
+// If the Archive contains the path, sets the "local" path (path with mountpoint stripped off)
+static bool getLocalPath(Archive* archive, const char* path, size_t length, const char** localPath) {
+  if (archive->mountLength == 0) {
+    *localPath = path;
+    return true;
+  }
+
+  if (length < archive->mountLength) {
+    return false;
+  }
+
+  if (memcmp(path, archive->mountpoint, archive->mountLength)) {
+    return false;
+  }
+
+  if (path[archive->mountLength] == '/' || path[archive->mountLength] == '\0') {
+    *localPath = path + archive->mountLength + (path[archive->mountLength] == '/');
+    return true;
+  }
+
+  return false;
+}
+
+// Returns the right archive to write to
+static Archive* getWriteArchive(const char** path, char buffer[LOVR_PATH_MAX]) {
+  if (isAbsolute(*path)) {
+    return state.root;
+  } else if (sanitize(*path, buffer, &(size_t) { LOVR_PATH_MAX })) {
+    *path = buffer;
+    return state.save;
+  } else {
+    return NULL;
+  }
+}
+
+// Checks if a path is part of an Archive's mountpoint but isn't in the Archive itself
+static bool isVirtualDirectory(Archive* archive, const char* path, size_t length) {
+  return length < archive->mountLength && (length == 0 || archive->mountpoint[length] == '/') && !memcmp(path, archive->mountpoint, length);
+}
+
+static bool mount(Archive* archive, bool append) {
+  FOREACH_ARCHIVE(a) {
+    lovrAssert(strcmp(a->path, archive->path), "Already mounted");
+  }
+
+  if (append) {
+    Archive* list = state.archives;
+    while (list && list->next) list = list->next;
+    *(list ? &list->next : &state.archives) = archive;
+  } else {
+    archive->next = state.archives;
+    state.archives = archive;
+  }
+
+  lovrRetain(archive);
+  return true;
+}
+
+static Archive* lovrArchiveCreate(const char* path, const char* mountpoint, const char* root);
+static void lovrArchiveDestroy(void* ref);
+
+// Entry
 
 bool lovrFilesystemInit(void) {
   if (!lovrModuleAcquire(&ref)) return true;
@@ -168,23 +238,29 @@ bool lovrFilesystemInit(void) {
   lovrFilesystemSetRequirePath("?.lua;?/init.lua");
 #endif
 
+  state.root = lovrArchiveCreate(NULL, NULL, NULL);
+  if (!state.root) return false;
+
   // On Android, the save directory is mounted early, because the identity is fixed to the package
   // name and it is convenient to be able to load main.lua and conf.lua from the save directory,
   // which requires it to be mounted early in the boot process.
 #ifdef __ANDROID__
-  size_t cursor = os_get_data_directory(state.savePath, sizeof(state.savePath));
+  char savePath[LOVR_PATH_MAX];
+  size_t cursor = os_get_data_directory(savePath, sizeof(savePath));
 
   // The data path ends in /package.id/files, so to extract the identity the '/files' is temporarily
   // chopped off and everything from the last slash is copied to the identity buffer
   if (cursor > 6) {
-    state.savePath[cursor - 6] = '\0';
-    char* id = strrchr(state.savePath, '/') + 1;
+    savePath[cursor - 6] = '\0';
+    char* id = strrchr(savePath, '/') + 1;
     size_t length = strlen(id);
     memcpy(state.identity, id, length);
     state.identity[length] = '\0';
-    state.savePath[cursor - 6] = '/';
-    state.savePathLength = cursor;
-    if (!lovrFilesystemMount(state.savePath, NULL, false, NULL)) {
+    savePath[cursor - 6] = '/';
+    state.save = lovrArchiveCreate(savePath, NULL, NULL);
+    if (!state.save || !mount(state.save, false)) {
+      lovrRelease(state.save, lovrArchiveDestroy);
+      state.save = NULL;
       state.identity[0] = '\0';
     }
   }
@@ -196,12 +272,12 @@ bool lovrFilesystemInit(void) {
 
 void lovrFilesystemDestroy(void) {
   if (!lovrModuleRelease(&ref)) return;
-  Archive* archive = state.archives;
-  while (archive) {
-    Archive* next = archive->next;
+  for (Archive* archive = state.archives, *next; archive; archive = next) {
+    next = archive->next;
     lovrRelease(archive, lovrArchiveDestroy);
-    archive = next;
   }
+  lovrRelease(state.save, lovrArchiveDestroy);
+  lovrRelease(state.root, lovrArchiveDestroy);
   lovrFilesystemUnwatch();
   lovrFree(state.requirePath);
   memset(&state, 0, sizeof(state));
@@ -210,11 +286,7 @@ void lovrFilesystemDestroy(void) {
 
 bool lovrFilesystemSetSource(const char* source) {
   lovrCheck(!state.source[0], "Source is already set!");
-  size_t length = strlen(source);
-  lovrCheck(sizeof(state.source) > length, "Source is too long!");
-  memcpy(state.source, source, length);
-  state.source[length] = '\0';
-  return true;
+  return checkfs(fs_resolve(source, state.source, sizeof(state.source)));
 }
 
 const char* lovrFilesystemGetSource(void) {
@@ -249,12 +321,13 @@ static dmon_watch_id watcher;
 
 void lovrFilesystemWatch(void) {
 #ifdef ANDROID
-  const char* path = state.savePath;
+  const char* path = state.save ? state.save->path : NULL;
+  if (!path) return;
 #else
   const char* path = state.source;
 #endif
   fs_info info;
-  if (!watcher.id && fs_stat(path, &info) == FS_OK && info.type == FILE_DIRECTORY) {
+  if (!watcher.id && fs_stat(path, &info) == FS_OK && info.type == FS_DIRECTORY) {
     dmon_init();
     watcher = dmon_watch(path, onFileEvent, DMON_WATCHFLAGS_RECURSIVE, NULL);
   }
@@ -274,188 +347,211 @@ bool lovrFilesystemIsFused(void) {
   return lovrFilesystemGetBundlePath(path, sizeof(path), &root) && !strcmp(state.source, path);
 }
 
-// Archives
+// Virtual Filesystem
 
 bool lovrFilesystemMount(const char* path, const char* mountpoint, bool append, const char* root) {
-  FOREACH_ARCHIVE(archive) {
-    if (!strcmp(archive->path, path)) {
-      return lovrSetError("Already mounted");
-    }
-  }
-
   Archive* archive = lovrArchiveCreate(path, mountpoint, root);
   if (!archive) return false;
-
-  if (append) {
-    Archive* list = state.archives;
-    while (list && list->next) list = list->next;
-    *(list ? &list->next : &state.archives) = archive;
-  } else {
-    archive->next = state.archives;
-    state.archives = archive;
-  }
-
-  return true;
+  bool success = mount(archive, append);
+  lovrRelease(archive, lovrArchiveDestroy);
+  return success;
 }
 
 bool lovrFilesystemUnmount(const char* path) {
+  char resolved[LOVR_PATH_MAX];
+  if (!checkfs(fs_resolve(path, resolved, LOVR_PATH_MAX))) {
+    return false;
+  }
+
   for (Archive** archive = &state.archives; *archive; archive = &(*archive)->next) {
-    if (!strcmp((*archive)->path, path)) {
+    if (!strcmp((*archive)->path, resolved)) {
       Archive* next = (*archive)->next;
       lovrRelease(*archive, lovrArchiveDestroy);
       *archive = next;
       return true;
     }
   }
+
   return false;
 }
 
-static bool archiveContains(Archive* archive, const char* path, size_t length) {
-  if (archive->mountLength == 0) return true;
-  if (length == archive->mountLength && !memcmp(path, archive->mountpoint, archive->mountLength)) return true;
-  if (length > archive->mountLength && path[archive->mountLength] == '/' && !memcmp(path, archive->mountpoint, archive->mountLength)) return true;
-  return false;
-}
+const char* lovrFilesystemGetRealDirectory(const char* path) {
+  if (isAbsolute(path)) {
+    lovrSetError("Not a virtual path");
+    return NULL;
+  }
 
-static bool mountpointContains(Archive* archive, const char* path, size_t length) {
-  return length < archive->mountLength && archive->mountpoint[length] == '/' && !memcmp(path, archive->mountpoint, length);
-}
-
-static Archive* archiveStat(const char* p, fs_info* info, bool needTime) {
-  char path[1024];
-  size_t length = sizeof(path);
-  if (!sanitize(p, path, &length)) {
+  char buffer[LOVR_PATH_MAX];
+  size_t length = sizeof(buffer);
+  if (!sanitize(path, buffer, &length)) {
     return NULL;
   }
 
   FOREACH_ARCHIVE(archive) {
-    if (archiveContains(archive, path, length)) {
-      if (archive->stat(archive, path, info, needTime)) {
-        return archive;
+    FileInfo info;
+    const char* localPath;
+    if (getLocalPath(archive, buffer, length, &localPath) && archive->fn->stat(archive, localPath, &info, false)) {
+      return archive->path;
+    } else if (isVirtualDirectory(archive, buffer, length)) {
+      return archive->path;
+    }
+  }
+
+  lovrSetError("Not found");
+  return NULL;
+}
+
+// IO
+
+bool lovrFilesystemStat(const char* path, FileInfo* info, bool needTime) {
+  if (isAbsolute(path)) {
+    return state.root->fn->stat(state.root, path, info, needTime);
+  }
+
+  char buffer[LOVR_PATH_MAX];
+  size_t length = sizeof(buffer);
+  if (!sanitize(path, buffer, &length)) {
+    return false;
+  }
+
+  FOREACH_ARCHIVE(archive) {
+    const char* localPath;
+    if (getLocalPath(archive, buffer, length, &localPath)) {
+      if (archive->fn->stat(archive, localPath, info, needTime)) {
+        return true;
       }
-    } else if (mountpointContains(archive, path, length)) {
-      // Virtual directory
+    } else if (isVirtualDirectory(archive, buffer, length)) {
       info->type = FILE_DIRECTORY;
-      info->lastModified = ~0ull;
       info->size = 0;
-      return archive;
-    }
-  }
-
-  lovrSetError("File not found");
-  return NULL;
-}
-
-const char* lovrFilesystemGetRealDirectory(const char* path) {
-  fs_info info;
-  Archive* archive = archiveStat(path, &info, false);
-  return archive ? archive->path : NULL;
-}
-
-bool lovrFilesystemIsFile(const char* path) {
-  fs_info info;
-  return archiveStat(path, &info, false) && info.type == FILE_REGULAR;
-}
-
-bool lovrFilesystemIsDirectory(const char* path) {
-  fs_info info;
-  return archiveStat(path, &info, false) && info.type == FILE_DIRECTORY;
-}
-
-bool lovrFilesystemGetSize(const char* path, uint64_t* size) {
-  fs_info info;
-  if (archiveStat(path, &info, false)) {
-    if (info.type == FILE_REGULAR) {
-      *size = info.size;
+      info->lastModified = ~0ull;
       return true;
-    } else {
-      return lovrSetError("Is directory");
     }
-  } else {
-    return false;
   }
+
+  return lovrSetError("Not found");
 }
 
-bool lovrFilesystemGetLastModified(const char* path, uint64_t* modtime) {
-  fs_info info;
-  if (archiveStat(path, &info, true)) {
-    *modtime = info.lastModified;
-    return true;
-  } else {
-    return false;
-  }
-}
-
-void* lovrFilesystemRead(const char* p, size_t* size) {
+void* lovrFilesystemRead(const char* path, size_t* size) {
+  Archive* archive = NULL;
   Handle handle;
-  char path[1024];
-  size_t length = sizeof(path);
-  if (sanitize(p, path, &length)) {
-    FOREACH_ARCHIVE(archive) {
-      if (!archiveContains(archive, path, length)) {
+
+  if (isAbsolute(path)) {
+    if (state.root->fn->open(state.root, path, OPEN_READ, &handle)) {
+      archive = state.root;
+    } else {
+      return NULL;
+    }
+  } else {
+    char buffer[LOVR_PATH_MAX];
+    size_t length = sizeof(buffer);
+    if (!sanitize(path, buffer, &length)) {
+      return NULL;
+    }
+
+    FOREACH_ARCHIVE(a) {
+      const char* localPath;
+      if (!getLocalPath(a, buffer, length, &localPath)) {
         continue;
       }
 
-      if (!archive->open(archive, path, &handle)) {
-        continue;
-      }
-
-      uint64_t bytes;
-      if (!archive->fsize(archive, &handle, &bytes)) {
-        archive->close(archive, &handle);
-        return NULL;
-      }
-
-      if (bytes > SIZE_MAX) {
-        archive->close(archive, &handle);
-        lovrSetError("File is too big");
-        return NULL;
-      }
-
-      *size = (size_t) bytes;
-      void* data = lovrMalloc(*size);
-
-      if (archive->read(archive, &handle, data, *size, size)) {
-        archive->close(archive, &handle);
-        return data;
-      } else {
-        archive->close(archive, &handle);
-        lovrFree(data);
-        return NULL;
+      if (a->fn->open(a, localPath, OPEN_READ, &handle)) {
+        archive = a;
+        break;
       }
     }
 
-    lovrSetError("File not found");
+    if (!archive) {
+      lovrSetError("Not found");
+      return NULL;
+    }
   }
-  return NULL;
+
+  uint64_t bytes;
+  if (!archive->fn->fsize(archive, &handle, &bytes)) {
+    archive->fn->close(archive, &handle);
+    return NULL;
+  }
+
+  if (bytes > SIZE_MAX) {
+    archive->fn->close(archive, &handle);
+    lovrSetError("File is too big");
+    return NULL;
+  }
+
+  *size = (size_t) bytes;
+  void* data = lovrMalloc(*size);
+  if (!archive->fn->read(archive, &handle, data, *size, size)) {
+    archive->fn->close(archive, &handle);
+    lovrFree(data);
+    return NULL;
+  }
+
+  archive->fn->close(archive, &handle);
+  return data;
+}
+
+bool lovrFilesystemWrite(const char* path, const char* content, size_t size, bool append) {
+  char buffer[LOVR_PATH_MAX];
+  Archive* archive = getWriteArchive(&path, buffer);
+  if (!archive) return false;
+
+  Handle handle;
+  if (!archive->fn->open(archive, path, append ? OPEN_APPEND : OPEN_WRITE, &handle)) {
+    return false;
+  }
+
+  size_t wrote = 0;
+  if (!archive->fn->write(archive, &handle, (const uint8_t*) content, size, &wrote)) {
+    archive->fn->close(archive, &handle);
+    return false;
+  }
+
+  if (wrote != size) {
+    archive->fn->close(archive, &handle);
+    return lovrSetError("Incomplete write");
+  }
+
+  return archive->fn->close(archive, &handle);
+}
+
+bool lovrFilesystemRemove(const char* path) {
+  char buffer[LOVR_PATH_MAX];
+  Archive* archive = getWriteArchive(&path, buffer);
+  return archive && archive->fn->remove(archive, path);
+}
+
+bool lovrFilesystemCreateDirectory(const char* path) {
+  char buffer[LOVR_PATH_MAX];
+  Archive* archive = getWriteArchive(&path, buffer);
+  return archive && archive->fn->mkdir(archive, path);
 }
 
 void lovrFilesystemGetDirectoryItems(const char* p, void (*callback)(void* context, const char* path), void* context) {
-  char path[1024];
-  size_t length = sizeof(path);
-  if (sanitize(p, path, &length)) {
-    FOREACH_ARCHIVE(archive) {
-      if (archive->mountLength == 0) {
-        archive->list(archive, path, callback, context);
-      } else if (memcmp(archive->mountpoint, path, MIN(length, archive->mountLength))) {
-        continue;
-      } else if (length < archive->mountLength && (archive->mountpoint[length] == '/' || length == 0)) {
-        size_t offset = length > 0 ? length + 1 : 0;
-        const char* leaf = archive->mountpoint + offset;
-        const char* slash = strchr(leaf, '/');
-        size_t sublength = slash ? slash - leaf : archive->mountLength - offset;
-        char buffer[1024];
-        memcpy(buffer, leaf, sublength);
-        buffer[sublength] = '\0';
-        callback(context, buffer);
-      } else if (path[archive->mountLength] == '/' || path[archive->mountLength] == '\0') {
-        archive->list(archive, path, callback, context);
+  if (isAbsolute(p)) {
+    fs_list(p, callback, context);
+  } else {
+    char path[LOVR_PATH_MAX];
+    size_t length = sizeof(path);
+    if (sanitize(p, path, &length)) {
+      FOREACH_ARCHIVE(archive) {
+        const char* localPath;
+        if (getLocalPath(archive, path, length, &localPath)) {
+          archive->fn->list(archive, localPath, callback, context);
+        } else if (isVirtualDirectory(archive, path, length)) {
+          char buffer[LOVR_PATH_MAX];
+          const char* start = length ? archive->mountpoint + length + 1 : archive->mountpoint;
+          const char* slash = strchr(start, '/');
+          size_t sublength = slash ? slash - start : archive->mountpoint + archive->mountLength - start;
+          memcpy(buffer, start, sublength);
+          buffer[sublength] = '\0';
+          callback(context, buffer);
+        }
       }
     }
   }
 }
 
-// Writing
+// Paths
 
 const char* lovrFilesystemGetIdentity(void) {
   return state.identity[0] == '\0' ? NULL : state.identity;
@@ -466,63 +562,62 @@ bool lovrFilesystemSetIdentity(const char* identity, bool precedence) {
   return true; // Android sets identity at startup
 #endif
 
+#ifdef _WIN32
+  const char SLASH = '\\';
+#else
+  const char SLASH = '/';
+#endif
+
   size_t length = strlen(identity);
 
-  if (state.identity[0] != '\0') {
-    return lovrSetError("Identity is already set");
-  }
+  lovrAssert(state.identity[0] == '\0', "Identity is already set");
+  lovrAssert(length > 0, "Identity can not be empty");
 
-  if (length == 0) {
-    return lovrSetError("Identity can not be empty");
-  }
+  char path[LOVR_PATH_MAX];
 
   // Initialize the save path to the data path
-  size_t cursor = os_get_data_directory(state.savePath, sizeof(state.savePath));
+  size_t cursor = os_get_data_directory(path, sizeof(path));
 
   // If the data path was too long or unavailable, fail
-  if (cursor == 0) {
-    return lovrSetError("Could not get appdata path");
-  }
+  lovrAssert(cursor > 0, "Could not get appdata path");
 
   bool fused = lovrFilesystemIsFused();
 
   // Make sure there is enough room to tack on /LOVR/<identity>
-  if (cursor + (fused ? 0 : 1 + strlen("LOVR")) + 1 + length >= sizeof(state.savePath)) {
-    return lovrSetError("Identity path is too long");
-  }
+  lovrAssert(cursor + (fused ? 0 : 1 + strlen("LOVR")) + 1 + length < sizeof(path), "Identity path is too long");
 
   if (!fused) {
-    state.savePath[cursor++] = SLASH;
-    memcpy(state.savePath + cursor, "LOVR", strlen("LOVR"));
+    path[cursor++] = SLASH;
+    memcpy(path + cursor, "LOVR", strlen("LOVR"));
     cursor += strlen("LOVR");
   }
 
   // Append /<identity>
-  state.savePath[cursor++] = SLASH;
-  memcpy(state.savePath + cursor, identity, length);
+  path[cursor++] = SLASH;
+  memcpy(path + cursor, identity, length);
   cursor += length;
-  state.savePath[cursor] = '\0';
-  state.savePathLength = cursor;
+  path[cursor] = '\0';
 
   // mkdir -p
   fs_info info;
-  if (fs_stat(state.savePath, &info) != FS_OK) {
-    for (char* slash = strchr(state.savePath, SLASH); slash; slash = strchr(slash + 1, SLASH)) {
+  if (fs_stat(path, &info) != FS_OK) {
+    for (char* slash = strchr(path, SLASH); slash; slash = strchr(slash + 1, SLASH)) {
       *slash = '\0';
-      fs_mkdir(state.savePath);
+      fs_mkdir(path);
       *slash = SLASH;
     }
 
-    if (!checkfs(fs_mkdir(state.savePath))) {
-      return lovrSetError("Failed to create identity folder: %s", lovrGetError());
-    }
+    lovrAssert(checkfs(fs_mkdir(path)), "Failed to create identity folder: %s", lovrGetError());
   }
 
   // Set the identity string
   memcpy(state.identity, identity, length + 1);
 
-  // Mount the fully resolved save path
-  if (!lovrFilesystemMount(state.savePath, NULL, !precedence, NULL)) {
+  state.save = lovrArchiveCreate(path, NULL, NULL);
+
+  if (!state.save || !mount(state.save, !precedence)) {
+    lovrRelease(state.save, lovrArchiveDestroy);
+    state.save = NULL;
     state.identity[0] = '\0';
     return false;
   }
@@ -531,63 +626,8 @@ bool lovrFilesystemSetIdentity(const char* identity, bool precedence) {
 }
 
 const char* lovrFilesystemGetSaveDirectory(void) {
-  return state.savePath;
+  return state.save ? state.save->path : NULL;
 }
-
-bool lovrFilesystemCreateDirectory(const char* path) {
-  char resolved[LOVR_PATH_MAX];
-  if (!valid(path) || !concat(resolved, state.savePath, state.savePathLength, path, strlen(path))) {
-    return false;
-  }
-
-  char* cursor = resolved + state.savePathLength;
-  while (*cursor == '/') cursor++;
-
-  while (*cursor) {
-    if (*cursor == '/') {
-      *cursor = '\0';
-      fs_mkdir(resolved);
-      *cursor = '/';
-    }
-    cursor++;
-  }
-
-  return checkfs(fs_mkdir(resolved));
-}
-
-bool lovrFilesystemRemove(const char* path) {
-  char resolved[LOVR_PATH_MAX];
-  if (!valid(path) || !concat(resolved, state.savePath, state.savePathLength, path, strlen(path))) {
-    return false;
-  }
-
-  return checkfs(fs_remove(resolved));
-}
-
-bool lovrFilesystemWrite(const char* path, const char* content, size_t size, bool append) {
-  char resolved[LOVR_PATH_MAX];
-  if (!valid(path) || !concat(resolved, state.savePath, state.savePathLength, path, strlen(path))) {
-    return false;
-  }
-
-  fs_handle file;
-  if (!checkfs(fs_open(resolved, append ? 'a' : 'w', &file))) {
-    return false;
-  }
-
-  size_t count;
-  if (!checkfs(fs_write(file, content, size, &count))) {
-    return false;
-  }
-
-  if (count != size) {
-    return lovrSetError("Incomplete write");
-  }
-
-  return checkfs(fs_close(file));
-}
-
-// Paths
 
 size_t lovrFilesystemGetAppdataDirectory(char* buffer, size_t size) {
   return os_get_data_directory(buffer, size);
@@ -618,22 +658,114 @@ void lovrFilesystemSetRequirePath(const char* requirePath) {
   state.requirePath = lovrStrdup(requirePath);
 }
 
-// Archive: dir
+// File
 
-static bool dir_resolve(Archive* archive, const char* fullpath, char* buffer) {
-  if (strlen(fullpath) == archive->mountLength) {
-    memcpy(buffer, archive->path, archive->pathLength);
-    buffer[archive->pathLength] = '\0';
-    return true;
+File* lovrFileCreate(const char* path, OpenMode mode) {
+  Archive* archive = NULL;
+  Handle handle = { 0 };
+
+  if (isAbsolute(path)) {
+    if (state.root->fn->open(state.root, path, mode, &handle)) {
+      archive = state.root;
+    }
+  } else {
+    char buffer[LOVR_PATH_MAX];
+    size_t length = sizeof(buffer);
+    if (!sanitize(path, buffer, &length)) {
+      return NULL;
+    }
+
+    if (mode == OPEN_READ) {
+      FOREACH_ARCHIVE(a) {
+        const char* localPath;
+        if (!getLocalPath(a, buffer, length, &localPath)) {
+          continue;
+        }
+
+        if (!a->fn->open(a, localPath, mode, &handle)) {
+          continue;
+        }
+
+        archive = a;
+        break;
+      }
+    } else if (state.save->fn->open(state.save, buffer, mode, &handle)) {
+      archive = state.save;
+    }
   }
 
-  const char* path = fullpath + (archive->mountLength ? archive->mountLength + 1 : 0);
-  return concat(buffer, archive->path, archive->pathLength, path, strlen(path));
+  if (!archive) {
+    return NULL;
+  }
+
+  File* file = lovrCalloc(sizeof(File));
+  file->ref = 1;
+  file->mode = mode;
+  file->handle = handle;
+  file->archive = archive;
+  file->path = lovrStrdup(path);
+  lovrRetain(archive);
+  return file;
 }
 
-static bool dir_open(Archive* archive, const char* path, Handle* handle) {
-  char resolved[LOVR_PATH_MAX];
-  return dir_resolve(archive, path, resolved) && checkfs(fs_open(resolved, 'r', &handle->file));
+void lovrFileDestroy(void* ref) {
+  File* file = ref;
+  if (file->archive) file->archive->fn->close(file->archive, &file->handle);
+  lovrRelease(file->archive, lovrArchiveDestroy);
+  lovrFree(file->path);
+  lovrFree(file);
+}
+
+const char* lovrFileGetPath(File* file) {
+  return file->path;
+}
+
+OpenMode lovrFileGetMode(File* file) {
+  return file->mode;
+}
+
+bool lovrFileGetSize(File* file, uint64_t* size) {
+  return file->archive->fn->fsize(file->archive, &file->handle, size);
+}
+
+bool lovrFileRead(File* file, void* data, size_t size, size_t* count) {
+  lovrCheck(file->mode == OPEN_READ, "File was not opened for reading");
+  return file->archive->fn->read(file->archive, &file->handle, data, size, count);
+}
+
+bool lovrFileWrite(File* file, const void* data, size_t size, size_t* count) {
+  lovrCheck(file->mode != OPEN_READ, "File was not opened for writing");
+  return file->archive->fn->write(file->archive, &file->handle, data, size, count);
+}
+
+bool lovrFileSeek(File* file, uint64_t offset) {
+  return file->archive->fn->seek(file->archive, &file->handle, offset);
+}
+
+uint64_t lovrFileTell(File* file) {
+  return file->handle.offset;
+}
+
+// Archive: dir
+
+static bool dir_resolve(Archive* archive, const char** path, char* buffer) {
+  if (!archive->path) return true;
+  size_t length1 = archive->pathLength;
+  size_t length2 = strlen(*path);
+  lovrAssert(length1 + 1 + length2 < LOVR_PATH_MAX, "Path is too long");
+  memcpy(buffer + length1 + 1, *path, length2);
+  buffer[length1 + 1 + length2] = '\0';
+  memcpy(buffer, archive->path, length1);
+  buffer[length1] = '/';
+  *path = buffer;
+  return true;
+}
+
+static bool dir_open(Archive* archive, const char* path, OpenMode mode, Handle* handle) {
+  char buffer[LOVR_PATH_MAX];
+  char modes[] = { 'r', 'w', 'a' };
+  handle->offset = 0;
+  return dir_resolve(archive, &path, buffer) && checkfs(fs_open(path, modes[mode], &handle->file));
 }
 
 static bool dir_close(Archive* archive, Handle* handle) {
@@ -642,6 +774,15 @@ static bool dir_close(Archive* archive, Handle* handle) {
 
 static bool dir_read(Archive* archive, Handle* handle, uint8_t* data, size_t size, size_t* count) {
   if (checkfs(fs_read(handle->file, data, size, count))) {
+    handle->offset += *count;
+    return true;
+  } else {
+    return false;
+  }
+}
+
+static bool dir_write(Archive* archive, Handle* handle, const uint8_t* data, size_t size, size_t* count) {
+  if (checkfs(fs_write(handle->file, data, size, count))) {
     handle->offset += *count;
     return true;
   } else {
@@ -668,17 +809,72 @@ static bool dir_fsize(Archive* archive, Handle* handle, uint64_t* size) {
   }
 }
 
-static bool dir_stat(Archive* archive, const char* path, fs_info* info, bool needTime) {
-  char resolved[LOVR_PATH_MAX];
-  return dir_resolve(archive, path, resolved) && checkfs(fs_stat(resolved, info));
+static bool dir_stat(Archive* archive, const char* path, FileInfo* info, bool needTime) {
+  fs_info fsinfo;
+  char buffer[LOVR_PATH_MAX];
+  if (dir_resolve(archive, &path, buffer) && checkfs(fs_stat(path, &fsinfo))) {
+    info->type = (FileType) fsinfo.type;
+    info->size = fsinfo.size;
+    info->lastModified = fsinfo.lastModified;
+    return true;
+  } else {
+    return false;
+  }
+}
+
+static bool dir_remove(Archive* archive, const char* path) {
+  char buffer[LOVR_PATH_MAX];
+  return dir_resolve(archive, &path, buffer) && checkfs(fs_remove(path));
+}
+
+static bool dir_mkdir(Archive* archive, const char* path) {
+  char buffer[LOVR_PATH_MAX];
+  char* cursor = buffer;
+
+  if (!archive->path) {
+    size_t length = strlen(path);
+    lovrAssert(length < sizeof(buffer), "Path is too long");
+    memcpy(buffer, path, length + 1);
+    cursor = buffer;
+  } else if (dir_resolve(archive, &path, buffer)) {
+    cursor = buffer + archive->pathLength;
+  } else {
+    return false;
+  }
+
+  while (*cursor == '/' || *cursor == '\\') cursor++;
+
+  while (*cursor) {
+    if (*cursor == '/' || *cursor == '\\') {
+      *cursor = '\0';
+      fs_mkdir(buffer);
+      *cursor = '/';
+    }
+    cursor++;
+  }
+
+  return checkfs(fs_mkdir(buffer));
 }
 
 static void dir_list(Archive* archive, const char* path, fs_list_cb callback, void* context) {
-  char resolved[LOVR_PATH_MAX];
-  if (dir_resolve(archive, path, resolved)) {
-    fs_list(resolved, callback, context);
+  char buffer[LOVR_PATH_MAX];
+  if (dir_resolve(archive, &path, buffer)) {
+    fs_list(path, callback, context);
   }
 }
+
+static ArchiveInterface ArchiveDir = {
+  .open = dir_open,
+  .close = dir_close,
+  .read = dir_read,
+  .write = dir_write,
+  .seek = dir_seek,
+  .fsize = dir_fsize,
+  .stat = dir_stat,
+  .remove = dir_remove,
+  .mkdir = dir_mkdir,
+  .list = dir_list
+};
 
 // Archive: zip
 
@@ -692,6 +888,7 @@ static void zip_free(Archive* archive) {
 }
 
 static bool zip_init(Archive* archive, const char* filename, const char* root) {
+
   // Map the zip file into memory
   if (!checkfs(fs_map(filename, (void**) &archive->data, &archive->size))) {
     return false;
@@ -858,9 +1055,7 @@ static bool zip_init(Archive* archive, const char* filename, const char* root) {
   return true;
 }
 
-static zip_node* zip_resolve(Archive* archive, const char* fullpath) {
-  if (strlen(fullpath) <= archive->mountLength) return &archive->nodes.data[0];
-  const char* path = fullpath + (archive->mountLength ? archive->mountLength + 1 : 0);
+static zip_node* zip_resolve(Archive* archive, const char* path) {
   size_t length = strlen(path);
   if (length == 0) return &archive->nodes.data[0];
   uint64_t hash = hash64(path, length);
@@ -868,16 +1063,12 @@ static zip_node* zip_resolve(Archive* archive, const char* fullpath) {
   return index == MAP_NIL ? NULL : &archive->nodes.data[index];
 }
 
-static bool zip_open(Archive* archive, const char* path, Handle* handle) {
+static bool zip_open(Archive* archive, const char* path, OpenMode mode, Handle* handle) {
+  lovrCheck(mode == OPEN_READ, "Read only");
+
   handle->node = zip_resolve(archive, path);
-
-  if (!handle->node) {
-    return lovrSetError("File not found");
-  }
-
-  if (handle->node->directory) {
-    return lovrSetError("Is directory");
-  }
+  lovrAssert(handle->node, "File not found");
+  lovrAssert(!handle->node->directory, "Is directory");
 
   if (handle->node->compressed) {
     zip_stream* stream = handle->stream = lovrMalloc(sizeof(zip_stream));
@@ -910,7 +1101,7 @@ static bool decompress(zip_node* node, zip_stream* stream, uint8_t* data, size_t
     size_t outSize = sizeof(stream->buffer);
     uint32_t flags = stream->outputCursor + outSize < node->uncompressedSize ? TINFL_FLAG_HAS_MORE_INPUT : 0;
     int status = tinfl_decompress(&stream->decompressor, input, &inSize, output, output, &outSize, flags);
-    if (status < 0) return lovrSetError("Could not decompress file");
+    lovrAssert(status >= 0, "Could not decompress file");
     size_t n = MIN(outSize, size);
     if (data) memcpy(data, stream->buffer, n), data += n;
     stream->inputCursor += inSize;
@@ -946,7 +1137,7 @@ static bool zip_read(Archive* archive, Handle* handle, uint8_t* data, size_t siz
     size_t inputSize = node->compressedSize;
     uint32_t flags = TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     int status = tinfl_decompress(&stream->decompressor, node->data, &inputSize, data, data, &size, flags);
-    if (status != TINFL_STATUS_DONE) return lovrSetError("Could not decompress file");
+    lovrAssert(status == TINFL_STATUS_DONE, "Could not decompress file");
     stream->outputCursor = size;
     handle->offset = size;
     *count = size;
@@ -1010,9 +1201,9 @@ static bool zip_fsize(Archive* archive, Handle* handle, uint64_t* size) {
   return true;
 }
 
-static bool zip_stat(Archive* archive, const char* path, fs_info* info, bool needTime) {
+static bool zip_stat(Archive* archive, const char* path, FileInfo* info, bool needTime) {
   zip_node* node = zip_resolve(archive, path);
-  if (!node) return lovrSetError("File not found");
+  lovrAssert(node, "File not found");
 
   // This is slow, so it's only done when asked for
   if (needTime) {
@@ -1037,7 +1228,7 @@ static void zip_list(Archive* archive, const char* path, fs_list_cb callback, vo
   const zip_node* node = zip_resolve(archive, path);
   if (!node) return;
   for (uint32_t i = node->firstChild; i != ~0u; i = node->nextSibling) {
-    char buffer[1024];
+    char buffer[LOVR_PATH_MAX];
     node = &archive->nodes.data[i];
     memcpy(buffer, node->filename, node->filenameLength);
     buffer[node->filenameLength] = '\0';
@@ -1045,33 +1236,44 @@ static void zip_list(Archive* archive, const char* path, fs_list_cb callback, vo
   }
 }
 
+static ArchiveInterface ArchiveZip = {
+  .open = zip_open,
+  .close = zip_close,
+  .read = zip_read,
+  .seek = zip_seek,
+  .fsize = zip_fsize,
+  .stat = zip_stat,
+  .list = zip_list
+};
+
 // Archive
 
-Archive* lovrArchiveCreate(const char* path, const char* mountpoint, const char* root) {
+static Archive* lovrArchiveCreate(const char* path, const char* mountpoint, const char* root) {
+  // Root archive
+  if (!path) {
+    Archive* archive = lovrCalloc(sizeof(Archive));
+    archive->ref = 1;
+    archive->fn = &ArchiveDir;
+    return archive;
+  }
+
+  char resolved[LOVR_PATH_MAX];
+  if (!checkfs(fs_resolve(path, resolved, LOVR_PATH_MAX))) {
+    return false;
+  }
+
   fs_info info;
-  if (!checkfs(fs_stat(path, &info))) {
+  if (!checkfs(fs_stat(resolved, &info))) {
     return NULL;
   }
 
   Archive* archive = lovrCalloc(sizeof(Archive));
   archive->ref = 1;
 
-  if (info.type == FILE_DIRECTORY) {
-    archive->open = dir_open;
-    archive->close = dir_close;
-    archive->read = dir_read;
-    archive->seek = dir_seek;
-    archive->fsize = dir_fsize;
-    archive->stat = dir_stat;
-    archive->list = dir_list;
-  } else if (zip_init(archive, path, root)) {
-    archive->open = zip_open;
-    archive->close = zip_close;
-    archive->read = zip_read;
-    archive->seek = zip_seek;
-    archive->fsize = zip_fsize;
-    archive->stat = zip_stat;
-    archive->list = zip_list;
+  if (info.type == FS_DIRECTORY) {
+    archive->fn = &ArchiveDir;
+  } else if (zip_init(archive, resolved, root)) {
+    archive->fn = &ArchiveZip;
   } else {
     lovrFree(archive);
     return NULL;
@@ -1083,97 +1285,17 @@ Archive* lovrArchiveCreate(const char* path, const char* mountpoint, const char*
     archive->mountLength = normalize(mountpoint, length, archive->mountpoint);
   }
 
-  archive->pathLength = strlen(path);
+  archive->pathLength = strlen(resolved);
   archive->path = lovrMalloc(archive->pathLength + 1);
-  memcpy(archive->path, path, archive->pathLength + 1);
+  memcpy(archive->path, resolved, archive->pathLength + 1);
 
   return archive;
 }
 
-void lovrArchiveDestroy(void* ref) {
+static void lovrArchiveDestroy(void* ref) {
   Archive* archive = ref;
   if (archive->data) zip_free(archive);
   lovrFree(archive->mountpoint);
   lovrFree(archive->path);
   lovrFree(archive);
-}
-
-// File
-
-File* lovrFileCreate(const char* p, OpenMode mode) {
-  char path[1024];
-  size_t length = sizeof(path);
-  if (!sanitize(p, path, &length)) {
-    return NULL;
-  }
-
-  Handle handle = { 0 };
-  Archive* archive = NULL;
-
-  if (mode == OPEN_READ) {
-    FOREACH_ARCHIVE(a) {
-      if (archiveContains(a, path, length) && a->open(a, path, &handle)) {
-        archive = a;
-        break;
-      }
-    }
-
-    lovrAssert(archive, "File not found");
-  } else {
-    char fullpath[LOVR_PATH_MAX];
-    if (!concat(fullpath, state.savePath, state.savePathLength, path, length)) {
-      return NULL;
-    }
-
-    if (!checkfs(fs_open(fullpath, mode == OPEN_APPEND ? 'a' : 'w', &handle.file))) {
-      return NULL;
-    }
-  }
-
-  File* file = lovrCalloc(sizeof(File));
-  file->ref = 1;
-  file->mode = mode;
-  file->handle = handle;
-  file->archive = archive;
-  file->path = lovrStrdup(path);
-  lovrRetain(archive);
-  return file;
-}
-
-void lovrFileDestroy(void* ref) {
-  File* file = ref;
-  if (file->archive) file->archive->close(file->archive, &file->handle);
-  lovrRelease(file->archive, lovrArchiveDestroy);
-  lovrFree(file->path);
-  lovrFree(file);
-}
-
-const char* lovrFileGetPath(File* file) {
-  return file->path;
-}
-
-OpenMode lovrFileGetMode(File* file) {
-  return file->mode;
-}
-
-bool lovrFileGetSize(File* file, uint64_t* size) {
-  return file->archive->fsize(file->archive, &file->handle, size);
-}
-
-bool lovrFileRead(File* file, void* data, size_t size, size_t* count) {
-  lovrCheck(file->mode == OPEN_READ, "File was not opened for reading");
-  return file->archive->read(file->archive, &file->handle, data, size, count);
-}
-
-bool lovrFileWrite(File* file, const void* data, size_t size, size_t* count) {
-  lovrCheck(file->mode != OPEN_READ, "File was not opened for writing");
-  return checkfs(fs_write(file->handle.file, data, size, count));
-}
-
-bool lovrFileSeek(File* file, uint64_t offset) {
-  return file->archive->seek(file->archive, &file->handle, offset);
-}
-
-uint64_t lovrFileTell(File* file) {
-  return file->handle.offset;
 }

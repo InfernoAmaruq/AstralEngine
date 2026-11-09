@@ -182,27 +182,28 @@ int l_lovrModelMetaGetNodeParent(lua_State* L) {
 int l_lovrModelMetaGetNodePosition(lua_State* L) {
   ModelMetadata* meta = luax_checkmodelmeta(L, 1);
   ModelNode* node = &meta->nodes[luax_checknodeindex(L, 2, meta)];
-  if (node->hasMatrix) {
-    float position[3];
-    mat4_getPosition(node->transform.matrix, position);
-    lua_pushnumber(L, position[0]);
-    lua_pushnumber(L, position[1]);
-    lua_pushnumber(L, position[2]);
-    return 3;
+  OriginType origin = luax_checkenum(L, 3, OriginType, "root");
+  if (node->hasMatrix || origin == ORIGIN_ROOT) {
+    float* matrix = origin == ORIGIN_ROOT ? node->globalTransform : node->transform.matrix;
+    lua_pushnumber(L, matrix[12]);
+    lua_pushnumber(L, matrix[13]);
+    lua_pushnumber(L, matrix[14]);
   } else {
     lua_pushnumber(L, node->transform.translation[0]);
     lua_pushnumber(L, node->transform.translation[1]);
     lua_pushnumber(L, node->transform.translation[2]);
-    return 3;
   }
+  return 3;
 }
 
 int l_lovrModelMetaGetNodeOrientation(lua_State* L) {
   ModelMetadata* meta = luax_checkmodelmeta(L, 1);
   ModelNode* node = &meta->nodes[luax_checknodeindex(L, 2, meta)];
+  OriginType origin = luax_checkenum(L, 3, OriginType, "root");
   float angle, ax, ay, az;
-  if (node->hasMatrix) {
-    mat4_getAngleAxis(node->transform.matrix, &angle, &ax, &ay, &az);
+  if (node->hasMatrix || origin == ORIGIN_ROOT) {
+    float* matrix = origin == ORIGIN_ROOT ? node->globalTransform : node->transform.matrix;
+    mat4_getAngleAxis(matrix, &angle, &ax, &ay, &az);
   } else {
     quat_getAngleAxis(node->transform.rotation, &angle, &ax, &ay, &az);
   }
@@ -216,9 +217,11 @@ int l_lovrModelMetaGetNodeOrientation(lua_State* L) {
 int l_lovrModelMetaGetNodeScale(lua_State* L) {
   ModelMetadata* meta = luax_checkmodelmeta(L, 1);
   ModelNode* node = &meta->nodes[luax_checknodeindex(L, 2, meta)];
-  if (node->hasMatrix) {
+  OriginType origin = luax_checkenum(L, 3, OriginType, "root");
+  if (node->hasMatrix || origin == ORIGIN_ROOT) {
     float scale[3];
-    mat4_getScale(node->transform.matrix, scale);
+    float* matrix = origin == ORIGIN_ROOT ? node->globalTransform : node->transform.matrix;
+    mat4_getScale(matrix, scale);
     lua_pushnumber(L, scale[0]);
     lua_pushnumber(L, scale[1]);
     lua_pushnumber(L, scale[2]);
@@ -233,10 +236,12 @@ int l_lovrModelMetaGetNodeScale(lua_State* L) {
 int l_lovrModelMetaGetNodePose(lua_State* L) {
   ModelMetadata* meta = luax_checkmodelmeta(L, 1);
   ModelNode* node = &meta->nodes[luax_checknodeindex(L, 2, meta)];
-  if (node->hasMatrix) {
+  OriginType origin = luax_checkenum(L, 3, OriginType, "root");
+  if (node->hasMatrix || origin == ORIGIN_ROOT) {
     float position[3], angle, ax, ay, az;
-    mat4_getPosition(node->transform.matrix, position);
-    mat4_getAngleAxis(node->transform.matrix, &angle, &ax, &ay, &az);
+    float* matrix = origin == ORIGIN_ROOT ? node->globalTransform : node->transform.matrix;
+    mat4_getPosition(matrix, position);
+    mat4_getAngleAxis(matrix, &angle, &ax, &ay, &az);
     lua_pushnumber(L, position[0]);
     lua_pushnumber(L, position[1]);
     lua_pushnumber(L, position[2]);
@@ -261,11 +266,13 @@ int l_lovrModelMetaGetNodePose(lua_State* L) {
 int l_lovrModelMetaGetNodeTransform(lua_State* L) {
   ModelMetadata* meta = luax_checkmodelmeta(L, 1);
   ModelNode* node = &meta->nodes[luax_checknodeindex(L, 2, meta)];
-  if (node->hasMatrix) {
+  OriginType origin = luax_checkenum(L, 3, OriginType, "root");
+  if (node->hasMatrix || origin == ORIGIN_ROOT) {
     float position[3], scale[4], angle, ax, ay, az;
-    mat4_getPosition(node->transform.matrix, position);
-    mat4_getScale(node->transform.matrix, scale);
-    mat4_getAngleAxis(node->transform.matrix, &angle, &ax, &ay, &az);
+    float* matrix = origin == ORIGIN_ROOT ? node->globalTransform : node->transform.matrix;
+    mat4_getPosition(matrix, position);
+    mat4_getScale(matrix, scale);
+    mat4_getAngleAxis(matrix, &angle, &ax, &ay, &az);
     lua_pushnumber(L, position[0]);
     lua_pushnumber(L, position[1]);
     lua_pushnumber(L, position[2]);
@@ -382,15 +389,9 @@ static int l_lovrModelDataGetMeshVertex(lua_State* L) {
   lua_pushnumber(L, vertex->position.x);
   lua_pushnumber(L, vertex->position.y);
   lua_pushnumber(L, vertex->position.z);
-#ifdef LOVR_WEBGPU
-  lua_pushnumber(L, vertex->normal.x);
-  lua_pushnumber(L, vertex->normal.y);
-  lua_pushnumber(L, vertex->normal.z);
-#else
   lua_pushnumber(L, MAX(((int32_t) (vertex->normal << 22) >> 22) / 511.f, -1.f));
   lua_pushnumber(L, MAX(((int32_t) (vertex->normal << 12) >> 22) / 511.f, -1.f));
   lua_pushnumber(L, MAX(((int32_t) (vertex->normal <<  2) >> 22) / 511.f, -1.f));
-#endif
   lua_pushnumber(L, vertex->uv.u);
   lua_pushnumber(L, vertex->uv.v);
   lua_pushnumber(L, vertex->uv2.u / 65535.f);
@@ -399,15 +400,9 @@ static int l_lovrModelDataGetMeshVertex(lua_State* L) {
   lua_pushinteger(L, vertex->color.g);
   lua_pushinteger(L, vertex->color.b);
   lua_pushinteger(L, vertex->color.a);
-#ifdef LOVR_WEBGPU
-  lua_pushnumber(L, vertex->tangent.x);
-  lua_pushnumber(L, vertex->tangent.y);
-  lua_pushnumber(L, vertex->tangent.z);
-#else
   lua_pushnumber(L, MAX(((int32_t) (vertex->tangent << 22) >> 22) / 511.f, -1.f));
   lua_pushnumber(L, MAX(((int32_t) (vertex->tangent << 12) >> 22) / 511.f, -1.f));
   lua_pushnumber(L, MAX(((int32_t) (vertex->tangent <<  2) >> 22) / 511.f, -1.f));
-#endif
   return 17;
 }
 
@@ -468,6 +463,34 @@ int l_lovrModelMetaGetMeshMaterial(lua_State* L) {
     lua_pushinteger(L, part->material + 1);
   }
   return 1;
+}
+
+int l_lovrModelDataGetTriangles(lua_State* L) {
+  ModelData* model = luax_checktype(L, 1, ModelData);
+  float* vertices;
+  uint32_t* indices;
+  uint32_t vertexCount, indexCount;
+  if (lua_isnoneornil(L, 2)) {
+    lovrModelDataGetTriangles(model, &vertices, &indices, &vertexCount, &indexCount);
+  } else {
+    uint32_t mesh = luax_checkmeshindex(L, 2, &model->meta);
+    float transform[16];
+    luax_readmat4(L, 3, transform, 3);
+    lovrModelDataGetMeshTriangles(model, mesh, transform, &vertices, &indices, &vertexCount, &indexCount);
+  }
+  lua_createtable(L, (int) vertexCount, 0);
+  for (uint32_t i = 0; i < 3 * vertexCount; i++) {
+    lua_pushnumber(L, vertices[i]);
+    lua_rawseti(L, -2, (int) i + 1);
+  }
+  lua_createtable(L, (int) indexCount, 0);
+  for (uint32_t i = 0; i < indexCount; i++) {
+    lua_pushinteger(L, indices[i] + 1);
+    lua_rawseti(L, -2, (int) i + 1);
+  }
+  lovrFree(vertices);
+  lovrFree(indices);
+  return 2;
 }
 
 static void luax_checkboundingbox(lua_State* L, int index, ModelMetadata* meta, float bounds[6]) {
@@ -602,19 +625,32 @@ static int l_lovrModelDataGetMaterial(lua_State* L) {
   lua_rawseti(L, -2, 4);
   lua_setfield(L, -2, "glow");
 
+  // Deprecated
   lua_createtable(L, 2, 0);
-  lua_pushnumber(L, material->uvShift[0]);
+  lua_pushnumber(L, material->quad[0]);
   lua_rawseti(L, -2, 1);
-  lua_pushnumber(L, material->uvShift[1]);
+  lua_pushnumber(L, material->quad[1]);
   lua_rawseti(L, -2, 2);
   lua_setfield(L, -2, "uvShift");
 
+  // Deprecated
   lua_createtable(L, 2, 0);
-  lua_pushnumber(L, material->uvScale[0]);
+  lua_pushnumber(L, material->quad[2]);
   lua_rawseti(L, -2, 1);
-  lua_pushnumber(L, material->uvScale[1]);
+  lua_pushnumber(L, material->quad[3]);
   lua_rawseti(L, -2, 2);
   lua_setfield(L, -2, "uvScale");
+
+  lua_createtable(L, 4, 0);
+  lua_pushnumber(L, material->quad[0]);
+  lua_rawseti(L, -2, 1);
+  lua_pushnumber(L, material->quad[1]);
+  lua_rawseti(L, -2, 2);
+  lua_pushnumber(L, material->quad[2]);
+  lua_rawseti(L, -2, 3);
+  lua_pushnumber(L, material->quad[3]);
+  lua_rawseti(L, -2, 4);
+  lua_setfield(L, -2, "quad");
 
   lua_pushnumber(L, material->metalness), lua_setfield(L, -2, "metalness");
   lua_pushnumber(L, material->roughness), lua_setfield(L, -2, "roughness");
@@ -632,6 +668,8 @@ static int l_lovrModelDataGetMaterial(lua_State* L) {
   PUSH_IMAGE(clearcoatTexture);
   PUSH_IMAGE(occlusionTexture);
   PUSH_IMAGE(normalTexture);
+
+  lua_pushboolean(L, material->doubleSided), lua_setfield(L, -2, "doubleSided");
 
   return 1;
 }
@@ -804,6 +842,7 @@ const luaL_Reg lovrModelData[] = {
   { "getMeshDrawMode", l_lovrModelMetaGetMeshDrawMode },
   { "getMeshDrawRange", l_lovrModelMetaGetMeshDrawRange },
   { "getMeshMaterial", l_lovrModelMetaGetMeshMaterial },
+  { "getTriangles", l_lovrModelDataGetTriangles },
 
   { "getWidth", l_lovrModelMetaGetWidth },
   { "getHeight", l_lovrModelMetaGetHeight },

@@ -29,7 +29,7 @@ static int luax_pushcastresult(lua_State* L, CastResult* hit) {
   } else {
     lua_pushinteger(L, hit->triangle + 1);
   }
-  lua_pushnumber(L, hit->fraction);
+  lua_pushnumber(L, hit->depth);
   return 10;
 }
 
@@ -47,7 +47,8 @@ static int luax_pushoverlapresult(lua_State* L, OverlapResult* hit) {
   } else {
     lua_pushinteger(L, hit->triangle + 1);
   }
-  return 9;
+  lua_pushnumber(L, hit->depth);
+  return 10;
 }
 
 static float castCallback(void* userdata, CastResult* hit) {
@@ -62,7 +63,7 @@ static float castCallback(void* userdata, CastResult* hit) {
 
 static float castClosestCallback(void* userdata, CastResult* hit) {
   *((CastResult*) userdata) = *hit;
-  return hit->fraction;
+  return hit->depth;
 }
 
 static float overlapCallback(void* userdata, OverlapResult* hit) {
@@ -70,14 +71,14 @@ static float overlapCallback(void* userdata, OverlapResult* hit) {
   lua_pushvalue(L, -1);
   int n = luax_pushoverlapresult(L, hit);
   lua_call(L, n, 1);
-  bool stop = lua_type(L, -1) == LUA_TBOOLEAN && lua_toboolean(L, -1);
+  float depth = lua_type(L, -1) == LUA_TNUMBER ? luax_tofloat(L, -1) : -FLT_MAX;
   lua_pop(L, 1);
-  return stop ? -FLT_MAX : FLT_MAX;
+  return -depth;
 }
 
-static float overlapFirstCallback(void* userdata, OverlapResult* hit) {
+static float overlapClosestCallback(void* userdata, OverlapResult* hit) {
   *((OverlapResult*) userdata) = *hit;
-  return -FLT_MAX;
+  return -hit->depth;
 }
 
 static void queryCallback(void* userdata, Collider* collider) {
@@ -146,6 +147,19 @@ static void contactCallback(void* userdata, World* world, Collider* a, Collider*
   luax_pushtype(L, Collider, b);
   luax_pushtype(L, Contact, contact);
   if (lua_pcall(L, 3, 0, 0)) {
+    lua_settop(L, 3); // Only keep first error
+  }
+}
+
+static void sleepCallback(void* userdata, World* world, Collider* collider, bool asleep) {
+  lua_State* L = userdata;
+  luax_pushstash(L, "lovr.world.sleep");
+  luax_pushtype(L, World, world);
+  lua_rawget(L, -2);
+  lua_remove(L, -2);
+  luax_pushtype(L, Collider, collider);
+  lua_pushboolean(L, asleep);
+  if (lua_pcall(L, 2, 0, 0)) {
     lua_settop(L, 3); // Only keep first error
   }
 }
@@ -272,6 +286,15 @@ static int l_lovrWorldGetTags(lua_State* L) {
     lua_pushstring(L, tags[i]);
     lua_rawseti(L, -2, i + 1);
   }
+  return 1;
+}
+
+static int l_lovrWorldIsTagStatic(lua_State* L) {
+  World* world = luax_checkworld(L, 1);
+  const char* tag = luaL_checkstring(L, 2);
+  bool isStatic;
+  luax_assert(L, lovrWorldIsTagStatic(world, tag, &isStatic));
+  lua_pushboolean(L, isStatic);
   return 1;
 }
 
@@ -414,7 +437,7 @@ static int l_lovrWorldOverlapShape(lua_State* L) {
   uint32_t filter = luax_checktagmask(L, index++, world);
   if (lua_isnoneornil(L, index)) {
     OverlapResult hit;
-    if (lovrWorldOverlapShape(world, shape, pose, maxDistance, filter, overlapFirstCallback, &hit)) {
+    if (lovrWorldOverlapShape(world, shape, pose, maxDistance, filter, overlapClosestCallback, &hit)) {
       return luax_pushoverlapresult(L, &hit);
     }
   } else {
@@ -493,7 +516,7 @@ static int l_lovrWorldIsCollisionEnabledBetween(lua_State* L) {
 static int l_lovrWorldGetCallbacks(lua_State* L) {
   luax_checkworld(L, 1);
   lua_settop(L, 1);
-  lua_createtable(L, 0, 3);
+  lua_createtable(L, 0, 5);
 
   luax_pushstash(L, "lovr.world.filter");
   lua_pushvalue(L, 1);
@@ -517,6 +540,12 @@ static int l_lovrWorldGetCallbacks(lua_State* L) {
   lua_pushvalue(L, 1);
   lua_rawget(L, -2);
   lua_setfield(L, 2, "exit");
+  lua_pop(L, 1);
+
+  luax_pushstash(L, "lovr.world.sleep");
+  lua_pushvalue(L, 1);
+  lua_rawget(L, -2);
+  lua_setfield(L, 2, "sleep");
   lua_pop(L, 1);
 
   return 1;
@@ -599,6 +628,7 @@ const luaL_Reg lovrWorld[] = {
   { "destroy", l_lovrWorldDestroy },
   { "isDestroyed", l_lovrWorldIsDestroyed },
   { "getTags", l_lovrWorldGetTags },
+  { "isTagStatic", l_lovrWorldIsTagStatic },
   { "getColliderCount", l_lovrWorldGetColliderCount },
   { "getJointCount", l_lovrWorldGetJointCount },
   { "getColliders", l_lovrWorldGetColliders },

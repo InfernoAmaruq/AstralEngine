@@ -84,7 +84,6 @@ typedef struct {
 } gltfScene;
 
 typedef struct {
-  atomic_uint done;
   Image* result;
   gltfImage* image;
   gltfBufferView* buffers;
@@ -160,14 +159,18 @@ static void* decodeBase64(char* str, size_t length, size_t* decodedLength) {
   return data;
 }
 
-static jsmntok_t* nomTexture(const char* json, jsmntok_t* token, uint32_t* imageIndex, gltfTexture* textures, ModelMaterial* material) {
+static jsmntok_t* nomTexture(const char* json, jsmntok_t* token, ModelMaterial* material, uint32_t* imageIndex, gltfTexture* textures) {
   for (int k = (token++)->size; k > 0; k--) {
     gltfString key = NOM_STR(json, token);
     if (STR_EQ(key, "index")) {
       uint32_t index = NOM_U32(json, token);
       gltfTexture* texture = &textures[index];
       *imageIndex = texture->image;
-    } else if (material && STR_EQ(key, "extensions")) {
+    } else if (imageIndex == &material->normalTexture && STR_EQ(key, "scale")) {
+      material->normalScale = NOM_FLOAT(json, token);
+    } else if (imageIndex == &material->occlusionTexture && STR_EQ(key, "strength")) {
+      material->occlusionStrength = NOM_FLOAT(json, token);
+    } else if (imageIndex == &material->texture && STR_EQ(key, "extensions")) {
       for (int j = (token++)->size; j > 0; j--) {
         gltfString key = NOM_STR(json, token);
         if (STR_EQ(key, "KHR_texture_transform")) {
@@ -175,12 +178,12 @@ static jsmntok_t* nomTexture(const char* json, jsmntok_t* token, uint32_t* image
             gltfString key = NOM_STR(json, token);
             if (STR_EQ(key, "offset")) {
               token++; // Enter array
-              material->uvShift[0] = NOM_FLOAT(json, token);
-              material->uvShift[1] = NOM_FLOAT(json, token);
+              material->quad[0] = NOM_FLOAT(json, token);
+              material->quad[1] = NOM_FLOAT(json, token);
             } else if (STR_EQ(key, "scale")) {
               token++; // Enter array
-              material->uvScale[0] = NOM_FLOAT(json, token);
-              material->uvScale[1] = NOM_FLOAT(json, token);
+              material->quad[2] = NOM_FLOAT(json, token);
+              material->quad[3] = NOM_FLOAT(json, token);
             } else {
               token = NOM(token);
             }
@@ -212,7 +215,6 @@ static void loadImage(void* arg) {
       void* data = decodeBase64(ctx->image->uri.data, ctx->image->uri.length, &size);
       if (!data) {
         ctx->error = lovrStrdup("Could not decode base64 image");
-        atomic_store(&ctx->done, 1);
         return;
       }
       blob = lovrBlobCreate(data, size, NULL);
@@ -222,7 +224,6 @@ static void loadImage(void* arg) {
 
       if (path[0] == '/') {
         ctx->error = lovrStrdup("Absolute paths in models are not supported");
-        atomic_store(&ctx->done, 1);
         return;
       }
 
@@ -254,7 +255,6 @@ static void loadImage(void* arg) {
         memcpy(ctx->error, message, messageLength);
         memcpy(ctx->error + messageLength, path, length);
         ctx->error[messageLength + length + 1] = '\0';
-        atomic_store(&ctx->done, 1);
         return;
       }
 
@@ -264,11 +264,9 @@ static void loadImage(void* arg) {
     ctx->result = lovrImageCreateFromFile(blob);
     lovrRelease(blob, lovrBlobDestroy);
   }
-
-  atomic_store(&ctx->done, 1);
 }
 
-static void startImageJob(ModelData* model, ImageJob* jobs, uint32_t index, gltfBufferView* buffers, gltfImage* images, ModelDataIO* io, char* basePath) {
+static void startImageJob(ModelData* model, ImageJob* jobs, atomic_uint* count, uint32_t index, gltfBufferView* buffers, gltfImage* images, ModelDataIO* io, char* basePath) {
   if (jobs[index].image) {
     return;
   }
@@ -278,9 +276,8 @@ static void startImageJob(ModelData* model, ImageJob* jobs, uint32_t index, gltf
   jobs[index].basePath = basePath;
   jobs[index].io = io;
 
-  if (!job_start(loadImage, &jobs[index])) {
+  if (!job_start(loadImage, &jobs[index], count)) {
     loadImage(&jobs[index]);
-    jobs[index].done = 1;
   }
 }
 
@@ -513,6 +510,7 @@ bool lovrModelDataInitGltf(ModelData** result, Blob* source, ModelDataIO* io) {
   gltfAnimationSampler* animationSamplers = NULL;
   gltfImage* images = NULL;
   ImageJob* imageJobs = NULL;
+  atomic_uint imageJobCount = 0;
   gltfTexture* textures = NULL;
   uint32_t* meshVertexCounts = NULL;
   gltfScene* scenes = NULL;
@@ -1010,16 +1008,16 @@ bool lovrModelDataInitGltf(ModelData** result, Blob* source, ModelDataIO* io) {
               material->color[2] = NOM_FLOAT(json, token);
               material->color[3] = NOM_FLOAT(json, token);
             } else if (STR_EQ(key, "baseColorTexture")) {
-              token = nomTexture(json, token, &material->texture, textures, material);
-              startImageJob(model, imageJobs, material->texture, buffers, images, io, filename);
+              token = nomTexture(json, token, material, &material->texture, textures);
+              startImageJob(model, imageJobs, &imageJobCount, material->texture, buffers, images, io, filename);
               *root = '\0';
             } else if (STR_EQ(key, "metallicFactor")) {
               material->metalness = NOM_FLOAT(json, token);
             } else if (STR_EQ(key, "roughnessFactor")) {
               material->roughness = NOM_FLOAT(json, token);
             } else if (STR_EQ(key, "metallicRoughnessTexture")) {
-              token = nomTexture(json, token, &material->metalnessTexture, textures, NULL);
-              startImageJob(model, imageJobs, material->metalnessTexture, buffers, images, io, filename);
+              token = nomTexture(json, token, material, &material->metalnessTexture, textures);
+              startImageJob(model, imageJobs, &imageJobCount, material->metalnessTexture, buffers, images, io, filename);
               material->roughnessTexture = material->metalnessTexture;
               *root = '\0';
             } else {
@@ -1027,16 +1025,16 @@ bool lovrModelDataInitGltf(ModelData** result, Blob* source, ModelDataIO* io) {
             }
           }
         } else if (STR_EQ(key, "normalTexture")) {
-          token = nomTexture(json, token, &material->normalTexture, textures, NULL);
-          startImageJob(model, imageJobs, material->normalTexture, buffers, images, io, filename);
+          token = nomTexture(json, token, material, &material->normalTexture, textures);
+          startImageJob(model, imageJobs, &imageJobCount, material->normalTexture, buffers, images, io, filename);
           *root = '\0';
         } else if (STR_EQ(key, "occlusionTexture")) {
-          token = nomTexture(json, token, &material->occlusionTexture, textures, NULL);
-          startImageJob(model, imageJobs, material->occlusionTexture, buffers, images, io, filename);
+          token = nomTexture(json, token, material, &material->occlusionTexture, textures);
+          startImageJob(model, imageJobs, &imageJobCount, material->occlusionTexture, buffers, images, io, filename);
           *root = '\0';
         } else if (STR_EQ(key, "emissiveTexture")) {
-          token = nomTexture(json, token, &material->glowTexture, textures, NULL);
-          startImageJob(model, imageJobs, material->glowTexture, buffers, images, io, filename);
+          token = nomTexture(json, token, material, &material->glowTexture, textures);
+          startImageJob(model, imageJobs, &imageJobCount, material->glowTexture, buffers, images, io, filename);
           *root = '\0';
         } else if (STR_EQ(key, "emissiveFactor")) {
           token++; // Enter array
@@ -1045,6 +1043,8 @@ bool lovrModelDataInitGltf(ModelData** result, Blob* source, ModelDataIO* io) {
           material->glow[2] = NOM_FLOAT(json, token);
         } else if (STR_EQ(key, "alphaCutoff")) {
           material->alphaCutoff = NOM_FLOAT(json, token);
+        } else if (STR_EQ(key, "doubleSided")) {
+          material->doubleSided = NOM_BOOL(json, token);
         } else if (STR_EQ(key, "name")) {
           gltfString name = NOM_STR(json, token);
           meta->materialLookup[material - meta->materials] = (uint32_t) hash64(name.data, name.length);
@@ -1067,7 +1067,6 @@ bool lovrModelDataInitGltf(ModelData** result, Blob* source, ModelDataIO* io) {
     uint32_t indexOffset = 0;
     uint32_t skinDataOffset = 0;
     uint32_t blendDataOffset = 0;
-    uint32_t blendShapeIndex = 0;
     ModelBlendShape* blendShapes = meta->blendShapes;
     for (int i = (token++)->size; i > 0; i--, mesh++) {
       mesh->parts = part;
@@ -1168,19 +1167,11 @@ bool lovrModelDataInitGltf(ModelData** result, Blob* source, ModelDataIO* io) {
               uint32_t vertexCount = positions->count;
               ModelVertex* vertices = model->vertices + vertexOffset;
               copyAttribute(vertices, positions, F32, 3, false, offsetof(ModelVertex, position), sizeof(ModelVertex), vertexCount, 0);
-#ifdef LOVR_WEBGPU
-              copyAttribute(vertices, normals, F32, 3, false, offsetof(ModelVertex, normal), sizeof(ModelVertex), vertexCount, 0);
-#else
               copyAttribute(vertices, normals, SN10x3, 1, false, offsetof(ModelVertex, normal), sizeof(ModelVertex), vertexCount, 0);
-#endif
               copyAttribute(vertices, uv1, F32, 2, false, offsetof(ModelVertex, uv), sizeof(ModelVertex), vertexCount, 0);
               copyAttribute(vertices, uv2, U16, 2, true, offsetof(ModelVertex, uv2), sizeof(ModelVertex), vertexCount, 0);
               copyAttribute(vertices, colors, U8, 4, true, offsetof(ModelVertex, color), sizeof(ModelVertex), vertexCount, 0xff);
-#ifdef LOVR_WEBGPU
-              copyAttribute(vertices, tangents, F32, 4, false, offsetof(ModelVertex, tangent), sizeof(ModelVertex), vertexCount, 0);
-#else
               copyAttribute(vertices, tangents, SN10x3, 1, false, offsetof(ModelVertex, tangent), sizeof(ModelVertex), vertexCount, 0);
-#endif
               mesh->vertexCount += vertexCount;
               vertexOffset += vertexCount;
 
@@ -1403,23 +1394,22 @@ bool lovrModelDataInitGltf(ModelData** result, Blob* source, ModelDataIO* io) {
     meta->rootNode = scenes[rootScene].node;
   }
 
+  while (atomic_load(&imageJobCount) > 0) {
+    job_spin();
+  }
+
   for (uint32_t i = 0; i < meta->imageCount; i++) {
     ImageJob* job = &imageJobs[i];
+    if (!job->image) continue;
 
-    if (job->image) {
-      while (!atomic_load(&job->done)) {
-        job_spin();
-      }
-
-      if (job->error) {
-        lovrSetError(job->error);
-        lovrFree(job->error);
-        job->error = NULL;
-        goto fail;
-      } else {
-        model->images[i] = job->result;
-        job->result = NULL;
-      }
+    if (job->error) {
+      lovrSetError(job->error);
+      lovrFree(job->error);
+      job->error = NULL;
+      goto fail;
+    } else {
+      model->images[i] = job->result;
+      job->result = NULL;
     }
   }
 
@@ -1444,13 +1434,12 @@ bool lovrModelDataInitGltf(ModelData** result, Blob* source, ModelDataIO* io) {
   return true;
 
 fail:
+  while (atomic_load(&imageJobCount) > 0) {
+    job_spin();
+  }
+
   for (uint32_t i = 0; i < meta->imageCount; i++) {
     ImageJob* job = &imageJobs[i];
-
-    while (!atomic_load(&job->done)) {
-      job_spin();
-    }
-
     lovrRelease(job->result, lovrImageDestroy);
     lovrFree(job->error);
   }

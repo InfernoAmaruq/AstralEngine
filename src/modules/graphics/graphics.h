@@ -23,6 +23,17 @@ typedef struct Readback Readback;
 typedef struct Pass Pass;
 
 typedef struct {
+  bool debug;
+  bool vsync;
+  bool stencil;
+  bool antialias;
+  bool lowPower;
+  bool hdr;
+  void* cacheData;
+  size_t cacheSize;
+} GraphicsConfig;
+
+typedef struct {
   uint32_t deviceId;
   uint32_t vendorId;
   const char* name;
@@ -52,11 +63,15 @@ typedef struct {
   bool depthClamp;
   bool depthResolve;
   bool raytracing;
+  bool foveation;
+  bool shaderDrawParameters;
   bool indirectDrawFirstInstance;
   bool packedBuffers;
   bool float64;
+  bool float16;
   bool int64;
   bool int16;
+  bool int8;
 } GraphicsFeatures;
 
 typedef struct {
@@ -126,6 +141,7 @@ void lovrGraphicsSetBackgroundColor(float background[4]);
 
 bool lovrGraphicsIsTimingEnabled(void);
 void lovrGraphicsSetTimingEnabled(bool enable);
+Readback* lovrGraphicsGetTiming(void);
 bool lovrGraphicsSubmit(Pass** passes, uint32_t count);
 bool lovrGraphicsPresent(void);
 bool lovrGraphicsWait(void);
@@ -133,9 +149,17 @@ bool lovrGraphicsWait(void);
 // Buffer
 
 typedef enum {
+  TYPE_I8,
+  TYPE_I8x2,
   TYPE_I8x4,
+  TYPE_U8,
+  TYPE_U8x2,
   TYPE_U8x4,
+  TYPE_SN8,
+  TYPE_SN8x2,
   TYPE_SN8x4,
+  TYPE_UN8,
+  TYPE_UN8x2,
   TYPE_UN8x4,
   TYPE_SN10x3,
   TYPE_UN10x3,
@@ -145,8 +169,10 @@ typedef enum {
   TYPE_U16,
   TYPE_U16x2,
   TYPE_U16x4,
+  TYPE_SN16,
   TYPE_SN16x2,
   TYPE_SN16x4,
+  TYPE_UN16,
   TYPE_UN16x2,
   TYPE_UN16x4,
   TYPE_I32,
@@ -157,6 +183,7 @@ typedef enum {
   TYPE_U32x2,
   TYPE_U32x3,
   TYPE_U32x4,
+  TYPE_F16,
   TYPE_F16x2,
   TYPE_F16x4,
   TYPE_F32,
@@ -368,35 +395,45 @@ const DataField* lovrShaderGetBufferFormat(Shader* shader, const char* name, uin
 
 // Material
 
-typedef struct {
-  float color[4];
-  float glow[4];
-  float uvShift[2];
-  float uvScale[2];
-  float sdfRange[2];
-  float metalness;
-  float roughness;
-  float clearcoat;
-  float clearcoatRoughness;
-  float occlusionStrength;
-  float normalScale;
-  float alphaCutoff;
-} MaterialData;
+typedef enum {
+  TEXTURE_COLOR,
+  TEXTURE_GLOW,
+  TEXTURE_METALNESS,
+  TEXTURE_ROUGHNESS,
+  TEXTURE_CLEARCOAT,
+  TEXTURE_OCCLUSION,
+  TEXTURE_NORMAL,
+  MAX_MATERIAL_TEXTURES
+} MaterialTexture;
 
-typedef struct {
-  MaterialData data;
-  Texture* texture;
-  Texture* glowTexture;
-  Texture* metalnessTexture;
-  Texture* roughnessTexture;
-  Texture* clearcoatTexture;
-  Texture* occlusionTexture;
-  Texture* normalTexture;
-} MaterialInfo;
-
-Material* lovrMaterialCreate(const MaterialInfo* info);
+Material* lovrMaterialCreate(Texture* texture);
 void lovrMaterialDestroy(void* ref);
-const MaterialInfo* lovrMaterialGetInfo(Material* material);
+void lovrMaterialGetColor(Material* material, float color[4]);
+bool lovrMaterialSetColor(Material* material, float color[4]);
+void lovrMaterialGetGlow(Material* material, float glow[4]);
+bool lovrMaterialSetGlow(Material* material, float glow[4]);
+void lovrMaterialGetQuad(Material* material, float quad[4]);
+bool lovrMaterialSetQuad(Material* material, float quad[4]);
+void lovrMaterialGetSdfRange(Material* material, float* x, float* y);
+bool lovrMaterialSetSdfRange(Material* material, float x, float y);
+float lovrMaterialGetMetalness(Material* material);
+bool lovrMaterialSetMetalness(Material* material, float metalness);
+float lovrMaterialGetRoughness(Material* material);
+bool lovrMaterialSetRoughness(Material* material, float roughness);
+float lovrMaterialGetClearcoat(Material* material);
+bool lovrMaterialSetClearcoat(Material* material, float clearcoat);
+float lovrMaterialGetClearcoatRoughness(Material* material);
+bool lovrMaterialSetClearcoatRoughness(Material* material, float clearcoatRoughness);
+float lovrMaterialGetOcclusionStrength(Material* material);
+bool lovrMaterialSetOcclusionStrength(Material* material, float occlusionStrength);
+float lovrMaterialGetNormalScale(Material* material);
+bool lovrMaterialSetNormalScale(Material* material, float normalScale);
+float lovrMaterialGetAlphaCutoff(Material* material);
+bool lovrMaterialSetAlphaCutoff(Material* material, float alphaCutoff);
+bool lovrMaterialIsDoubleSided(Material* material);
+void lovrMaterialSetDoubleSided(Material* material, bool doubleSided);
+Texture* lovrMaterialGetTexture(Material* material, MaterialTexture type);
+bool lovrMaterialSetTexture(Material* material, MaterialTexture type, Texture* texture);
 
 // Font
 
@@ -503,11 +540,6 @@ typedef struct {
   uint32_t raytracerFlags;
 } ModelInfo;
 
-typedef enum {
-  ORIGIN_ROOT,
-  ORIGIN_PARENT
-} OriginType;
-
 Model* lovrModelCreate(const ModelInfo* info);
 Model* lovrModelClone(Model* model);
 void lovrModelDestroy(void* ref);
@@ -518,7 +550,7 @@ void lovrModelResetBlendShapes(Model* model);
 bool lovrModelAnimate(Model* model, uint32_t animationIndex, float time, float alpha);
 float lovrModelGetBlendShapeWeight(Model* model, uint32_t index);
 void lovrModelSetBlendShapeWeight(Model* model, uint32_t index, float weight);
-void lovrModelGetNodeTransform(Model* model, uint32_t node, float* position, float* scale, float* rotation, OriginType origin);
+void lovrModelGetNodeTransform(Model* model, uint32_t node, float* position, float* scale, float* rotation, int origin);
 void lovrModelSetNodeTransform(Model* model, uint32_t node, float* position, float* scale, float* rotation, float alpha);
 bool lovrModelIsNodeVisible(Model* model, uint32_t node);
 void lovrModelSetNodeVisible(Model* model, uint32_t node, bool visible);
@@ -526,7 +558,8 @@ Buffer* lovrModelGetVertexBuffer(Model* model);
 Buffer* lovrModelGetIndexBuffer(Model* model);
 Mesh* lovrModelGetMesh(Model* model, uint32_t index);
 Texture* lovrModelGetTexture(Model* model, uint32_t index);
-Material* lovrModelGetMaterial(Model* model, uint32_t index);
+bool lovrModelGetMaterial(Model* model, uint32_t index, Material** material);
+bool lovrModelSetMaterial(Model* model, uint32_t index, Material* material);
 bool lovrModelBuildRaytracer(Model* model);
 
 // Raytracer
@@ -548,6 +581,13 @@ bool lovrRaytracerBuild(Raytracer* raytracer);
 
 // Readback
 
+typedef struct {
+  double duration;
+  double start;
+  double finish;
+  double submit;
+} Timing;
+
 Readback* lovrReadbackCreateBuffer(Buffer* buffer, uint32_t offset, uint32_t extent);
 Readback* lovrReadbackCreateTexture(Texture* texture, uint32_t offset[4], uint32_t extent[3]);
 void lovrReadbackDestroy(void* ref);
@@ -556,6 +596,7 @@ bool lovrReadbackWait(Readback* readback);
 void* lovrReadbackGetData(Readback* readback, DataField** format, uint32_t* count);
 struct Blob* lovrReadbackGetBlob(Readback* readback);
 struct Image* lovrReadbackGetImage(Readback* readback);
+bool lovrReadbackGetTimestamps(Readback* readback, Pass*** passes, Timing** timings, uint32_t* count);
 
 // Pass
 
@@ -584,6 +625,8 @@ typedef struct {
   Attachment color[4];
   Attachment depth;
   Texture* foveation;
+  bool foveationOffset;
+  bool readonlyDepth;
   uint32_t depthFormat;
   uint32_t samples;
 } Canvas;
@@ -707,7 +750,7 @@ void lovrPassSetBlendState(Pass* pass, uint32_t index, bool enable, BlendState c
 void lovrPassSetColor(Pass* pass, float color[4]);
 void lovrPassSetColorWrite(Pass* pass, uint32_t index, bool r, bool g, bool b, bool a);
 void lovrPassSetDepthTest(Pass* pass, CompareMode test);
-void lovrPassSetDepthWrite(Pass* pass, bool write);
+bool lovrPassSetDepthWrite(Pass* pass, bool write);
 void lovrPassSetDepthOffset(Pass* pass, float offset, float sloped);
 void lovrPassSetDepthClamp(Pass* pass, bool clamp);
 void lovrPassSetFaceCull(Pass* pass, CullMode mode);

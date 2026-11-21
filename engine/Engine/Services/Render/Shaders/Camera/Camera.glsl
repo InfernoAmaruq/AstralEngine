@@ -4,9 +4,9 @@
 
 #ifdef GL_FRAGMENT_SHADER
 vec4 lovrmain(){
-    vec4 CurrentColor;
+    vec4 CurrentColor = DefaultColor;
     Surface s = PBR_GetSurface(CurrentColor);
-
+    
     CurrentColor = DoOIT(CurrentColor);
 
     if (!Transparent) // otherwise write to normal buffer

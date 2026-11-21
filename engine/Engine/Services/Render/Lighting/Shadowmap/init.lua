@@ -2,7 +2,7 @@ local Renderer, Lighting = select(1, ...)
 
 local Shadowmap = {}
 
-local Manager = loadfile("Manager")(Renderer, Lighting)
+local Manager = loadfile(lovr.filesystem.getCurrentPath().."/../Manager.lua")(Renderer, Lighting)
 
 Shadowmap.Add = Manager.Register
 Shadowmap.Remove = Manager.Deregister

@@ -5,7 +5,7 @@ local ShaderType = Enum({
     Graphics = 2,
 }, "ShaderType")
 
-local ShaderPath = { "Engine/Services/Render/Shaders/", "GAMEFILE/Assets/Shaders/" }
+local ShaderPath = { "@Engine/Engine/Services/Render/Shaders/", "@Src/Assets/Shaders/" }
 
 local Normalize = lovr.filesystem.normalize
 local IsFile = lovr.filesystem.isFile

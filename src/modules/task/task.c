@@ -21,6 +21,7 @@ bool lovrTaskModuleInit(void) {
 
 void lovrTaskModuleDestroy(void) {
   if (!lovrModuleRelease(&ref)) return;
+
   while (state.pool) {
     Task* task = state.pool;
     state.pool = task->next;

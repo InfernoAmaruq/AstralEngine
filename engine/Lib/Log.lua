@@ -1,5 +1,5 @@
 -- set up our logging tools
-local AnsiColorLib = require("Lib/ANSIText")
+local AnsiColorLib = require("./ANSIText")
 
 local BaseIO = io.output()
 AstralEngine[".Internal"].BaseIO = BaseIO

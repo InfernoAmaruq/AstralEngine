@@ -108,14 +108,24 @@ end
 
 -- RENDERING DATA
 
-for _, File in ipairs(lovr.filesystem.getAliasedFiles("RenderCalls")) do
-    local f = loadfile(File)(Renderer)
-    if f then
-        Renderer.Late[#Renderer.Late + 1] = f
-    end
+local Path1 = lovr.filesystem.getCurrentPath().."/../RenderCalls/"
+local Path2 = "@Src/Assets/RenderCalls"
+for _, File in ipairs(lovr.filesystem.getDirectoryItems(Path1)) do
+  local f = loadfile(Path1..File)(Renderer)
+  if f then
+      Renderer.Late[#Renderer.Late + 1] = f
+  end
 end
 
-Renderer.Lighting = loadfile("Lighting")(Renderer)
+for _, File in ipairs(lovr.filesystem.getDirectoryItems(Path2)) do
+  local f = loadfile(Path2..File)(Renderer)
+  if f then
+      Renderer.Late[#Renderer.Late + 1] = f
+  end
+end
+
+local Path = lovr.filesystem.getCurrentPath().."/../Lighting/init.lua"
+Renderer.Lighting = loadfile(Path)(Renderer)
 
 GetService.AddService("Renderer", Renderer)
 

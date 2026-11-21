@@ -114,7 +114,7 @@ Lighting.RemoveLight = function(LightEntity)
 end
 
 if meta.getdefined("Lighting", "DoShadowmap") then
-    Lighting.Shadowmap = loadfile("Shadowmap")(Renderer, Lighting)
+    Lighting.Shadowmap = loadfile(lovr.filesystem.getCurrentPath().."/../Shadowmap/init.lua")(Renderer, Lighting)
 end
 
 return Lighting

@@ -4,7 +4,7 @@ if MAX_CONTROLLERS <= 0 then
     return
 end
 
-local SignalLib = require("Lib/Signal")
+local SignalLib = require("@Engine/Lib/Signal")
 local Controller = {}
 
 Controller.MAX_CONTROLLERS = MAX_CONTROLLERS

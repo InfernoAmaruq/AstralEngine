@@ -16,11 +16,11 @@ AstralEngine.Timer = { TimeScale = 1, GetTime = lovr.timer.getTime }
 function lovr.load()
     -- LOAD MISC
 
-    _G.Enum = require("Lib.Enum")
+    _G.Enum = require("Lib/Enum")
     require("Engine/Graphics")
 
-    local Bridge = loadfile("Engine/LOVRBridge")() -- we want it to run once and be freed after. So we avoid caching
-    Bridge.Alias() -- alias early for compat reasons
+    local Bridge = require("Engine/LOVRBridge") -- we want it to run once and be freed after. So we avoid caching
+    Bridge.Alias()
 
     -- INITIALISE SERVICES
     require("Engine")
@@ -35,14 +35,10 @@ function lovr.load()
     AstralEngine.Plugins.ANSIColor = AnsiColorLib
 
     for _, Dir in ipairs(lovr.filesystem.getDirectoryItems("/Plugins")) do
-        lovr.filesystem.alias("/Plugins/" .. Dir, "Plugins")
+        PluginHandler.Load("/Plugins/"..Dir)
     end
-    for _, Dir in ipairs(lovr.filesystem.getDirectoryItems(package.GAME_PATH.."/Plugins")) do
-        lovr.filesystem.alias(package.GAME_PATH.."/Plugins/" .. Dir, "Plugins")
-    end
-
-    for _, PluginFolder in ipairs(lovr.filesystem.getAliased("Plugins")) do
-        PluginHandler.Load(PluginFolder)
+    for _, Dir in ipairs(lovr.filesystem.getDirectoryItems("@Src/Plugins")) do
+        PluginHandler.Load("@Src/Plugins/"..Dir)
     end
 
     -- LOADING ALL OTHER SERVICES
@@ -133,23 +129,23 @@ function lovr.run()
     -- load main scene
 
     -- try execute core script first
-    local HasWorld, WorldRes = pcall(loadfile,package.GAME_PATH.."/PhysicsWorld.lua")
+    if AstralEngine.Filesystem.IsFile("@Src/PhysicsWorld.lua") then
+      local Ok, Data = pcall(loadfile, "@Src/PhysicsWorld.lua")
 
-    if HasWorld and WorldRes then
-        local Ok, WorldData = pcall(WorldRes)
-        if not Ok then AstralEngine.Error("Failed to load PhysicsWorld.lua file: "..WorldData,"PHYSICS") end
-        local ps = GetService"Physics"
-        if WorldData then
-            local W = ps.NewWorld(WorldData)
-            ps.SetMainWorld(W)
-        end
-    elseif HasWorld and not WorldRes then
-        local ps = GetService"Physics"
-        local W = ps.NewWorld(WorldData)
-        ps.SetMainWorld(W)
+      if not Ok or not Data then AstralEngine.Error("Failed to load PhysicsWorld.lua file: "..Data,"PHYSICS") return end
+
+      Ok, Data = pcall(Data)
+
+      if not Ok then AstralEngine.Error("Failed to run PhysicsWorld.lua file: "..Data,"PHYSICS") end
+
+      local Physics = GetService("Physics")
+      Physics.SetMainWorld(Physics.NewWorld(Data))
+    else
+      local Physics = GetService("Physics")
+      Physics.SetMainWorld(Physics.NewWorld())
     end
 
-    local Ok, Err = pcall(loadfile,package.GAME_PATH.."/launch.lua")
+    local Ok, Err = pcall(loadfile,"@Src/launch.lua")
     local Sched = GetService"Scheduler"
 
     if Ok then

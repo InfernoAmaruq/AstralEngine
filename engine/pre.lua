@@ -1,107 +1,17 @@
--- mount engine path
-local PATH = arg.game
-if not PATH then
-    return -1
-end
-
-local ExeFold = lovr.filesystem.getWorkingDirectory()
-
-local REL_PATH = lovr.filesystem.normalize(lovr.filesystem.toUnix(ExeFold .. "/" .. PATH))
-
 _G.__BOOT = {}
 _G.AstralEngine = {
     System = {},
     Signals = {},
     [".Internal"] = {},
-} --[[@as any]]
-
-lovr.filesystem.extractor = lovr.filesystem.load(package.ENG_PATH .. "/Lib/Extractor.lua")()
-loadfile, require, package.loadlib = unpack(lovr.filesystem.load(package.ENG_PATH .. "/Lib/Require.lua")())
-
-if not lovr.filesystem.isFused() or not lovr.filesystem.isDirectory(package.GAME_PATH) then
-    local mnt, err = lovr.filesystem.mount(PATH, package.GAME_PATH, true)
-    if not mnt then
-        mnt, err = lovr.filesystem.mount(REL_PATH, package.GAME_PATH, true)
-    end
-    if not mnt then
-        print("FAILED TO MOUNT GAME PATH <" .. PATH .. ">:", err)
-        return -1
-    end
-end
-
-local Real = lovr.filesystem.getRealDirectory(package.ENG_PATH)
-local AliasMap = {
-    Shaders = "Shaders",
-    COMPONENTS = "Components",
-    RenderCalls = "RenderCalls",
 }
 
--- mount core systems
-
-local ShaderPath
-local IsZip = Real:sub(-4) == ".zip"
-if not IsZip and not lovr.filesystem.isFused() then
-    lovr.filesystem.mountRecursively(Real, "", "", function(Name, _, True)
-        if AliasMap[Name] then
-            if AliasMap[Name] == AliasMap.Shaders then
-                ShaderPath = True
-            end
-            lovr.filesystem.alias(True, AliasMap[Name])
-        elseif ShaderPath and True:find(ShaderPath) then
-            local Sub = True:gsub(ShaderPath, "")
-            lovr.filesystem.alias(True, AliasMap.Shaders .. Sub)
-        end
-    end)
-else
-    local function ProcessDir(path, callback, recursive)
-        for _, item in ipairs(lovr.filesystem.getDirectoryItems(path)) do
-            local FullPath = path ~= "" and (path .. "/" .. item) or item
-            local Info = lovr.filesystem.isFile(FullPath)
-            if Info then
-                callback(FullPath)
-            else
-                callback(FullPath)
-                ProcessDir(FullPath, callback, recursive)
-            end
-        end
-    end
-
-    ProcessDir(package.ENG_PATH, function(True)
-        local Name = string.match(True, "([^/]+)$")
-        if AliasMap[Name] then
-            if AliasMap[Name] == AliasMap.Shaders then
-                ShaderPath = True
-            end
-            lovr.filesystem.alias(True, AliasMap[Name])
-        elseif ShaderPath and True:find(ShaderPath) then
-            local Sub = True:gsub(ShaderPath, "")
-            lovr.filesystem.alias(True, AliasMap.Shaders .. Sub)
-        end
-    end, true)
-end
+lovr.filesystem.load("@Engine/Lib/Loader.lua")()
 
 -- make some IO fixes
 require("Lib/Log.lua")
 
--- mount game folders
-local GameAliasTable = {
-    Components = AliasMap.COMPONENTS,
-    Shaders = AliasMap.Shaders,
-    Scenes = "Scenes",
-}
-
-lovr.filesystem.mountRecursively(PATH, package.GAME_PATH, package.GAME_PATH, function(Name, _, VfsPath)
-    if GameAliasTable[Name] then
-        if Name == "Components" and VfsPath:find("Plugin") then
-            return
-        end
-
-        lovr.filesystem.alias(VfsPath, GameAliasTable[Name])
-    end
-end)
-
 -- parse config
-local ok, ConfigFile = pcall(require, package.GAME_PATH .. "/config")
+local ok, ConfigFile = pcall(require, "@Src/config")
 
 if ok then
     ConfigFile = ConfigFile or {}

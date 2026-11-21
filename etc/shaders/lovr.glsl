@@ -259,7 +259,7 @@ mat3 getTangentMatrix() {
     B *= invmax;
 
     if (dot(cross(N,T), B) < 0.0){
-	T *= -1;
+      T *= -1;
     }
 
     return mat3(T, B, N);

@@ -648,7 +648,6 @@ int luaopen_lovr_filesystem(lua_State* L) {
   lua_newtable(L);
   luax_register(L, lovrFilesystem);
   luax_registertype(L, File);
-  luax_registerloader(L, luaLoader, 2, 0);
   lua_pushboolean(L, false);
   luax_registerloader(L, libLoader, 3, 1);
   lua_pushboolean(L, true);

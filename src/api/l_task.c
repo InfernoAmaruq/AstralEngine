@@ -206,7 +206,7 @@ static int l_lovrTaskStart(lua_State* L) {
   int status = luax_runtask(task, args);
 
   if (!task->waiting) {
-    lovrTaskDestroy(task);
+    //lovrTaskDestroy(task);
 
     if (status != 0 && status != LUA_YIELD) {
       lua_pushvalue(T, -1);
@@ -477,7 +477,7 @@ static int l_lovrTaskIsYieldable(lua_State* L){
     return 1;
 }
 
-static bool luax_taskyield(void** ctx){
+static bool luax_taskyield(void** ctx, bool* v){
     return true;
 }
 

@@ -34,7 +34,7 @@ for i,v in pairs(ParamsList) do
     Physics[i] = v
 end
 
-local Meta = loadfile("./PhysAPI")(Physics)
+local Meta = loadfile(lovr.filesystem.getCurrentPath().."/../PhysAPI.lua")(Physics)
 for i,v in pairs(Meta.Methods) do
     Physics[i] = v
 end

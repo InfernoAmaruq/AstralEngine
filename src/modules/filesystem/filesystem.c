@@ -122,26 +122,6 @@ static bool isAbsolute(const char* path) {
 #endif
 }
 
-// Rejects any path component that would escape the virtual filesystem (./, ../, :, and \)
-static bool valid(const char* path) {
-  if (path[0] == '.' && (path[1] == '\0' || path[1] == '.')) {
-    return lovrSetError("Invalid path");
-  }
-
-  do {
-    if (
-      *path == ':' ||
-      *path == '\\' ||
-      (*path == '/' && path[1] == '.' &&
-      (path[2] == '.' ? (path[3] == '/' || path[3] == '\0') : (path[2] == '/' || path[2] == '\0')))
-    ) {
-      return lovrSetError("Invalid path");
-    }
-  } while (*path++ != '\0');
-
-  return true;
-}
-
 // Buffer must be at least as big as path length
 static size_t normalize(const char* path, size_t length, char* buffer) {
   size_t i = 0;
@@ -157,12 +137,63 @@ static size_t normalize(const char* path, size_t length, char* buffer) {
   return n;
 }
 
+static size_t resolveAndNormalize(const char *path, size_t length, char *buffer)
+{
+    size_t out = 0;
+    size_t i = 0;
+
+    while (i < length) {
+        /* skip consecutive slashes */
+        while (i < length && path[i] == '/')
+            i++;
+        if (i >= length)
+            break;
+
+        /* find the end of this component */
+        size_t start = i;
+        while (i < length && path[i] != '/')
+            i++;
+        size_t len = i - start;
+
+        if (len == 1 && path[start] == '.') {
+            /* "." -> nothing to do */
+            continue;
+        }
+
+        if (len == 2 && path[start] == '.' && path[start + 1] == '.') {
+            /* ".." -> remove the last component, if there is one */
+            if (out > 1) {
+                while (out > 1 && buffer[out - 1] != '/')
+                    out--;               /* drop the component's chars */
+                if (out > 1)
+                    out--;               /* drop the slash before it */
+            }
+            continue;
+        }
+
+        /* normal component: append with a separating slash */
+        if (out > 1)
+            buffer[out++] = '/';
+        memcpy(buffer + out, path + start, len);
+        out += len;
+    }
+
+    /* preserve a trailing slash if the input had one */
+    if (length > 0 && path[length - 1] == '/' && out > 1)
+        buffer[out++] = '/';
+
+    buffer[out] = '\0';
+    return out;
+}
+
+
 // Validates path and strips leading, trailing, and consecutive slashes, updating length
 static bool sanitize(const char* path, char* buffer, size_t* length) {
-  if (!valid(path)) return false;
   size_t pathLength = strlen(path);
+
   lovrAssert(pathLength < *length, "Path is too long");
-  *length = normalize(path, pathLength, buffer);
+  *length = resolveAndNormalize(path, pathLength, buffer);
+
   return true;
 }
 

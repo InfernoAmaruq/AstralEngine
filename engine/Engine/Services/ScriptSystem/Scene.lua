@@ -1,7 +1,7 @@
 return function(ScriptService, Ctx)
-    local Signal = require("../../Lib/Signal.lua")
+    local Signal = require("@Engine/Lib/Signal.lua")
 
-    local ScenesPath = package.GAME_PATH .. "/Assets/Scenes/"
+    local ScenesPath = "@Src/Assets/Scenes/"
 
     local AppendsToTry = { "", ".lbmf", ".lua" }
 

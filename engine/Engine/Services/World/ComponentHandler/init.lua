@@ -286,13 +286,13 @@ end
 
 function Component.LoadComponents()
     Component.LoadComponents = nil
-    local Files = lovr.filesystem.getAliasedFiles("Components")
 
-    for _, f in pairs(Files) do
+    for _, Folder in ipairs({"@Engine/Engine/Services/World/ComponentHandler/Components", "@Src/Assets/Components"}) do
+      for _, f in ipairs(lovr.filesystem.getDirectoryItems(Folder)) do
         if f:match("%.lua$") then
             AstralEngine.Log("LOAD COMPONENT FILE: " .. f, "info", "COMPONENT")
 
-            local File = loadfile(f)
+            local File = loadfile(Folder.."/"..f)
 
             if File then
                 local S, Res = pcall(File)
@@ -316,6 +316,7 @@ function Component.LoadComponents()
         end
 
         ::continue::
+      end
     end
 
     local ANSI = AstralEngine.Plugins.ANSIColor

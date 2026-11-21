@@ -57,20 +57,20 @@ Surface getMaterialSurface(){
 
     vec4 sColor = Material_Color;
 
-	if (Material_UsePixelSampler) {
+    if (Material_UsePixelSampler) {
 	    s = newSurface();
 	    linearMaterial(s);
-	} else {
+    } else {
 	    s = newSurface();
-        applyMaterial(s);
+      applyMaterial(s);
     }
 
-	s.baseColor *= sColor;
-    
+    s.baseColor *= sColor;
+      
     vec4 emissiveColor = Material_Emissive;
     s.emissive.rgb += emissiveColor.rgb * emissiveColor.a;
 
-	finalizeSurface(s);
+    finalizeSurface(s);
 
     return s;
 }

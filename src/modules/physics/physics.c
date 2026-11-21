@@ -2369,12 +2369,6 @@ ConvexShape* lovrConvexShapeClone(ConvexShape* parent, float* scale) {
   return shape;
 }
 
-void lovrConvexShapeSetScale(ConvexShape* convex, float* scale){
-  const JPH_Shape* hull = JPH_DecoratedShape_GetInnerShape((const JPH_DecoratedShape*) convex->handle);
-  JPH_Shape* scaledHull = (JPH_Shape*) JPH_ScaledShape_Create(hull, vec3_toJolt(scale));
-  lovrShapeReplace(convex, scaledHull);
-}
-
 uint32_t lovrConvexShapeGetPointCount(ConvexShape* shape) {
   const JPH_ConvexHullShape* hull = (const JPH_ConvexHullShape*) JPH_DecoratedShape_GetInnerShape((const JPH_DecoratedShape*) shape->handle);
   return JPH_ConvexHullShape_GetNumPoints(hull);

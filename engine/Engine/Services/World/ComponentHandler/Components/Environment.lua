@@ -1,6 +1,6 @@
 local Component = GetService("Component")
 
-local EmptySkybox = AstralEngine.Graphics.NewTexture(1, 1, 6)
+local EmptySkybox = AstralEngine.Graphics.NewTexture(1, 1, 6, {type = "cube"})
 
 local Environment = { Name = "Environment" }
 

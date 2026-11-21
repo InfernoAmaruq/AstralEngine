@@ -76,7 +76,7 @@ end
 
 local COUNTER = 0
 
-local function COMPILE_LOADSTRING(c, NAME)
+local function Preprocess(c)
     for i = 1, #meta.LoadfileAppendStack do
         local S = meta.LoadfileAppendStack[i]
         c = S .. c
@@ -87,7 +87,7 @@ local function COMPILE_LOADSTRING(c, NAME)
     if Lexer.FSearch(c) or Verify(c) then
         COUNTER = COUNTER + 1
         local N = COUNTER
-        c = PREPROCESS(c, N, NAME)
+        c = PREPROCESS(c, N)
         local Passes = 1
         repeat
             Dirs, c = Lexer.ExtractDirectives(c)
@@ -100,30 +100,18 @@ local function COMPILE_LOADSTRING(c, NAME)
         Free(N)
         COUNTER = COUNTER - 1
     end
-    local f, err = loadstring(c, NAME)
-    if not f then
-        print("TRIED TO LOAD:", c)
-        error("RECOMPILER ERROR: " .. err, 2)
-    end
-    return f
+
+    return c
 end
 
-_G.comp_loadstring = COMPILE_LOADSTRING
+package.setpreprocessor(Preprocess)
 
-Recompiler.Loadfile = function(path, fenv)
-    if lovr.filesystem.isFile(path) then
-        local c = lovr.filesystem.read(path, -1)
-        if c then
-            local DATA = COMPILE_LOADSTRING(c, path)
-            return fenv and setfenv(DATA, fenv) or DATA
-        end
-    end
+_G.comp_loadstring = function(x,y)
+  return loadstring(Preprocess(x),y)
 end
-
-_G.__BOOT.REQUIRELIB_OVERRIDE("loadfile", Recompiler.Loadfile)
 
 do -- GETTING ALL THE META FILES
-    local MetaTagsFolder = package.ENG_PATH .. "/Compile/Metatags/"
+    local MetaTagsFolder = "@Engine/Compile/Metatags/"
     local Items = lovr.filesystem.getDirectoryItems(MetaTagsFolder)
     for _, v in ipairs(Items) do
         if lovr.filesystem.isFile(MetaTagsFolder .. v) then

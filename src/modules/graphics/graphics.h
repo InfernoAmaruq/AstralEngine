@@ -23,17 +23,6 @@ typedef struct Readback Readback;
 typedef struct Pass Pass;
 
 typedef struct {
-  bool debug;
-  bool vsync;
-  bool stencil;
-  bool antialias;
-  bool lowPower;
-  bool hdr;
-  void* cacheData;
-  size_t cacheSize;
-} GraphicsConfig;
-
-typedef struct {
   uint32_t deviceId;
   uint32_t vendorId;
   const char* name;

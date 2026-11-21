@@ -1,4 +1,4 @@
-local SignalLib = require("Lib/Signal")
+local SignalLib = require("@Engine/Lib/Signal")
 
 -- NOTE: This service allocates events which are later wired in LOVRBridge
 

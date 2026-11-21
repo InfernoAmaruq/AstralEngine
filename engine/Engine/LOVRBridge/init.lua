@@ -229,7 +229,7 @@ LVRB.ConnectDevices = function()
 end
 
 LVRB.LoadWindow = function()
-    local Sig = require("Lib.Signal")
+    local Sig = require("@Engine/Lib/Signal")
 
     AstralEngine.Signals.OnFocusChanged = Sig.new(true)
 

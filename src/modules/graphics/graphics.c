@@ -642,6 +642,8 @@ static struct {
   _Atomic(Font*) defaultFont;
   Buffer* defaultBuffer;
   Texture* defaultTexture;
+  Texture* defaultNormalTexture;
+  Texture* defaultMetalAndRoughTexture;
   Material* defaultMaterial;
   Sampler* defaultSamplers[2];
   _Atomic(Shader*) defaultShaders[DEFAULT_SHADER_COUNT];
@@ -730,7 +732,6 @@ bool lovrGraphicsInit(GraphicsConfig* config) {
 
   gpu_config gpu = {
     .debug = config->debug,
-    .lowPower = config->lowPower,
     .fnLog = onMessage,
     .fnAlloc = lovrMalloc,
     .fnFree = lovrFree,
@@ -827,49 +828,65 @@ bool lovrGraphicsInit(GraphicsConfig* config) {
   state.barrier.flush |= GPU_CACHE_TRANSFER_WRITE;
   state.barrier.clear |= GPU_CACHE_VERTEX | GPU_CACHE_UNIFORM | GPU_CACHE_STORAGE_READ;
 
-  // Default Texture
+  // Default Textures
 
-  Image* image = lovrImageCreateRaw(4, 4, FORMAT_RGBA8, false);
-  if (!image) goto fail;
+  float mat[4 * 3] = { // ordered same as it is in the 'state' struct, Color > Normal > Metalness and Roughness
+    1.f, 1.f, 1.f, 1.f,
+    0.5f, 0.5f, 1.f, 1.f,
+    1.f, 0.5f, 0.0f, 1.f
+  };
 
-  float white[4] = { 1.f, 1.f, 1.f, 1.f };
-  for (uint32_t y = 0; y < 4; y++) {
-    for (uint32_t x = 0; x < 4; x++) {
-      lovrImageSetPixel(image, x, y, white);
+  for (int i = 0; i < 3; ++i){
+    Image* tempImage = lovrImageCreateRaw(4, 4, FORMAT_RGBA8, false);
+
+    if (!tempImage) goto fail;
+
+    float* curVec = &mat[i * 4];
+
+    for (int x = 0; x < 4; ++x){
+      for (int y = 0; y < 4; ++y){
+        lovrImageSetPixel(tempImage,x,y,curVec);
+      }
     }
+
+    TextureInfo texInf = (TextureInfo){
+      .type = TEXTURE_2D,
+      .usage = TEXTURE_SAMPLE,
+      .format = FORMAT_RGBA8,
+      .width = 4,
+      .height = 4,
+      .layers = 1,
+      .mipmaps = 1,
+      .samples = 1,
+      .srgb = false,
+      .imageCount = 1,
+      .images = &tempImage,
+    };
+
+    if (i == 0){
+      texInf.label = "Color Default";
+      state.defaultTexture = lovrTextureCreate(&texInf);
+    } else if (i == 1){
+      texInf.label = "Normal Default";
+      state.defaultNormalTexture = lovrTextureCreate(&texInf);
+    } else {
+      texInf.label = "Metalness And Roughness Default";
+      state.defaultMetalAndRoughTexture = lovrTextureCreate(&texInf);
+    }
+
+    lovrRelease(tempImage, lovrImageDestroy);
   }
 
-  state.defaultTexture = lovrTextureCreate(&(TextureInfo) {
-    .type = TEXTURE_2D,
-    .usage = TEXTURE_SAMPLE,
-    .format = FORMAT_RGBA8,
-    .width = 4,
-    .height = 4,
-    .layers = 1,
-    .mipmaps = 1,
-    .samples = 1,
-    .srgb = false,
-    .imageCount = 1,
-    .images = &image,
-    .label = "Default Texture"
-  });
-
-  lovrRelease(image, lovrImageDestroy);
-  if (!state.defaultTexture) goto fail;
+  if (!state.defaultTexture || !state.defaultNormalTexture || !state.defaultMetalAndRoughTexture) goto fail;
 
   // Default Material
 
-  state.defaultMaterial = lovrMaterialCreate(&(MaterialInfo) {
-    .data.color = { 1.f, 1.f, 1.f, 1.f },
-    .data.uvScale = { 1.f, 1.f },
-    .data.metalness = .5f,
-    .data.roughness = 1.f,
-    .data.normalScale = 1.f,
-    .data.occlusionStrength = 1.f,
-    .texture = state.defaultTexture
-  });
+  state.defaultMaterial = lovrMaterialCreate(NULL);
 
   if (!state.defaultMaterial) goto fail;
+
+  lovrMaterialSetRoughness(state.defaultMaterial, 1.f);
+  lovrMaterialSetMetalness(state.defaultMaterial, 0.5f);
 
   // Default Samplers
 
@@ -975,6 +992,8 @@ void lovrGraphicsDestroy(void) {
   lovrRelease(state.defaultFont, lovrFontDestroy);
   lovrRelease(state.defaultBuffer, lovrBufferDestroy);
   lovrRelease(state.defaultTexture, lovrTextureDestroy);
+  lovrRelease(state.defaultNormalTexture, lovrTextureDestroy);
+  lovrRelease(state.defaultMetalAndRoughTexture, lovrTextureDestroy);
   lovrRelease(state.defaultMaterial, lovrMaterialDestroy);
   lovrRelease(state.defaultSamplers[0], lovrSamplerDestroy);
   lovrRelease(state.defaultSamplers[1], lovrSamplerDestroy);
@@ -4223,79 +4242,6 @@ const DataField* lovrShaderGetBufferFormat(Shader* shader, const char* name, uin
   return NULL;
 }
 
-// Material
-
-static Texture* defaultNormalMap = NULL;
-static Texture* defaultRoughnessAndMetalnessMap = NULL; // lovr uses G and B channels for each
-static Texture* defaultEmissiveMap = NULL;
-
-void lovrInitDefaultMaps(){
-    if (defaultNormalMap) return;
-
-    TextureInfo texInf[3];
-
-    static float pixels[4 * 3] = {
-        .5f, .5f, 1.f, 1.f, // normal
-        1.f, .5f, 0.f, 1.f, // mat
-        1.f, 1.f, 1.f, 1.f
-    };
-
-    for (int i = 0; i < 3; ++i){
-        Image** images;
-
-        Image* tempImage = lovrImageCreateRaw(1,1,FORMAT_RGBA8,true);
-
-        images = &tempImage;
-
-        lovrImageSetPixel(images[0],0,0,&pixels[i * 4]);
-
-        texInf[i] = (TextureInfo){
-            .type = TEXTURE_2D,
-            .format = FORMAT_RGBA8,
-            .width = 1,
-            .height = 1,
-            .layers = 1,
-            .mipmaps = ~0u,
-            .samples = 1,
-            .usage = TEXTURE_SAMPLE,
-            .imageCount = 1,
-            .srgb = false,
-            .images = images
-        };
-
-        Texture* tex = lovrTextureCreate(&texInf[0]);
-
-        if (i == 0)
-            defaultNormalMap = tex;
-        else if (i == 1)
-            defaultRoughnessAndMetalnessMap = tex;
-        else
-            defaultEmissiveMap = tex;
-
-        lovrRelease(images[0],lovrImageDestroy);
-    }
-}
-
-Material* lovrMaterialCreate(const MaterialInfo* info) {
-  lovrInitDefaultMaps();
-
-  Texture* textures[] = {
-    info->texture,
-    info->glowTexture ? info->glowTexture : defaultEmissiveMap,
-    info->metalnessTexture ? info->metalnessTexture : defaultRoughnessAndMetalnessMap,
-    info->roughnessTexture ? info->roughnessTexture : defaultRoughnessAndMetalnessMap,
-    info->clearcoatTexture,
-    info->occlusionTexture ? info->occlusionTexture : defaultRoughnessAndMetalnessMap,
-    info->normalTexture ? info->normalTexture : defaultNormalMap
-  };
-
-  for (uint32_t i = 0; i < COUNTOF(textures); i++) {
-    if (!textures[i]) continue;
-    lovrCheck(i == 0 || textures[i]->info.type == TEXTURE_2D, "Material textures must be 2D");
-    lovrCheck(textures[i]->info.samples == 1, "Material textures can not be multisampled");
-    lovrCheck(textures[i]->info.usage & TEXTURE_SAMPLE, "Textures must be created with the 'sample' usage to use them in Materials");
-  }
-
   // TODO this should be more fine-grained
 static bool lovrMaterialAllocate(Material* material) {
   mtx_lock(&state.lock);
@@ -4439,8 +4385,14 @@ Material* lovrMaterialCreate(Texture* texture) {
     material->bindings[i + 1] = (gpu_binding) {
       .number = i + 1,
       .type = GPU_SLOT_SAMPLED_TEXTURE,
-      .texture.object = state.defaultTexture->sampleViewFloat
     };
+
+    gpu_texture* defTexture;
+    if (i == TEXTURE_NORMAL) defTexture = state.defaultNormalTexture->sampleViewFloat;
+    else if (i == TEXTURE_ROUGHNESS || i == TEXTURE_METALNESS) defTexture = state.defaultMetalAndRoughTexture->sampleViewFloat;
+    else defTexture = state.defaultTexture->sampleViewFloat;
+
+    material->bindings[i + 1].texture.object = defTexture;
   }
 
   // Setting the texture takes care of allocating the material and writing the bindings, and avoids
@@ -4618,7 +4570,22 @@ bool lovrMaterialSetTexture(Material* material, MaterialTexture type, Texture* t
 
   lovrRelease(material->textures[type], lovrTextureDestroy);
   material->textures[type] = texture;
-  material->bindings[type + 1].texture.object = (texture ? texture : state.defaultTexture)->sampleViewFloat;
+
+  if (texture)
+    material->bindings[type + 1].texture.object = texture->sampleViewFloat;
+  else {
+    gpu_texture* defaultTex;
+
+    if (type == TEXTURE_NORMAL)
+      defaultTex = state.defaultNormalTexture->sampleViewFloat;
+    else if (type == TEXTURE_ROUGHNESS || type == TEXTURE_METALNESS)
+      defaultTex = state.defaultMetalAndRoughTexture->sampleViewFloat;
+    else
+      defaultTex = state.defaultTexture->sampleViewFloat;
+
+    material->bindings[type + 1].texture.object = defaultTex;
+  }
+
   lovrRetain(texture);
 
   gpu_bundle_info bundleInfo = { .layout = state.materialLayout->gpu };

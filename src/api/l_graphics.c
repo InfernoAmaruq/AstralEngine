@@ -434,7 +434,6 @@ static int l_lovrGraphicsInitialize(lua_State* L) {
     .vsync = false,
     .stencil = false,
     .antialias = true,
-    .lowPower = false,
     .hdr = false
   };
 
@@ -458,10 +457,6 @@ static int l_lovrGraphicsInitialize(lua_State* L) {
 
       lua_getfield(L, -1, "antialias");
       config.antialias = lua_toboolean(L, -1);
-      lua_pop(L, 1);
-
-      lua_getfield(L, -1, "lowpower");
-      config.lowPower = lua_toboolean(L, -1);
       lua_pop(L, 1);
 
       lua_getfield(L, -1, "hdr");
@@ -1514,102 +1509,7 @@ static int l_lovrGraphicsNewMaterial(lua_State* L) {
     return luax_typeerror(L, 1, "Image, Texture, or table");
   }
 
-  lua_getfield(L, 1, "uvShift");
-  if (lua_type(L, -1) == LUA_TNUMBER) {
-    float shift = lua_tonumber(L, -1);
-    info.data.uvShift[0] = shift;
-    info.data.uvShift[1] = shift;
-  } else if (lua_type(L, -1) == LUA_TTABLE) {
-    lua_rawgeti(L, -1, 1);
-    lua_rawgeti(L, -2, 2);
-    info.data.uvShift[0] = luax_optfloat(L, -2, 0.f);
-    info.data.uvShift[1] = luax_optfloat(L, -1, 0.f);
-    lua_pop(L, 2);
-  } else if (!lua_isnil(L, -1)) {
-    float* v = luax_checkvector(L, -1, V_VEC2, "vec2, table, or nil");
-    info.data.uvShift[0] = v[0];
-    info.data.uvShift[1] = v[1];
-  }
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "uvScale");
-  if (lua_isnil(L, -1)) {
-    info.data.uvScale[0] = 1.f;
-    info.data.uvScale[1] = 1.f;
-  } else if (lua_isnumber(L, -1)) {
-    float scale = lua_tonumber(L, -1);
-    info.data.uvScale[0] = scale;
-    info.data.uvScale[1] = scale;
-  } else if (lua_type(L, -1) == LUA_TTABLE) {
-    lua_rawgeti(L, -1, 1);
-    lua_rawgeti(L, -2, 2);
-    info.data.uvScale[0] = luax_optfloat(L, -2, 1.f);
-    info.data.uvScale[1] = luax_optfloat(L, -1, 1.f);
-    lua_pop(L, 2);
-  } else {
-    float* v = luax_checkvector(L, -1, V_VEC2, "vec2, table, or nil");
-    info.data.uvScale[0] = v[0];
-    info.data.uvScale[1] = v[1];
-  }
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "metalness");
-  info.data.metalness = luax_optfloat(L, -1, 1.f);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "roughness");
-  info.data.roughness = luax_optfloat(L, -1, 1.f);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "clearcoat");
-  info.data.clearcoat = luax_optfloat(L, -1, 0.f);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "clearcoatRoughness");
-  info.data.clearcoatRoughness = luax_optfloat(L, -1, 0.f);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "occlusionStrength");
-  info.data.occlusionStrength = luax_optfloat(L, -1, 1.f);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "normalScale");
-  info.data.normalScale = luax_optfloat(L, -1, 1.f);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "alphaCutoff");
-  info.data.alphaCutoff = luax_optfloat(L, -1, 0.f);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "texture");
-  info.texture = luax_opttexture(L, -1);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "glowTexture");
-  info.glowTexture = luax_opttexture(L, -1);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "metalnessTexture");
-  info.metalnessTexture = luax_opttexture(L, -1);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "roughnessTexture");
-  info.roughnessTexture = luax_opttexture(L, -1);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "clearcoatTexture");
-  info.clearcoatTexture = luax_opttexture(L, -1);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "occlusionTexture");
-  info.occlusionTexture = luax_opttexture(L, -1);
-  lua_pop(L, 1);
-
-  lua_getfield(L, 1, "normalTexture");
-  info.normalTexture = luax_opttexture(L, -1);
-  lua_pop(L, 1);
-
-  Material* material = lovrMaterialCreate(&info);
+  Material* material = lovrMaterialCreate(NULL);
   luax_assert(L, material);
   luax_pushtype(L, Material, material);
   lovrRelease(material, lovrMaterialDestroy);
@@ -1723,7 +1623,6 @@ static int l_lovrGraphicsNewMaterial(lua_State* L) {
 
   return 1;
 }
-
 static int l_lovrGraphicsNewFont(lua_State* L) {
   FontInfo info = { 0 };
 

@@ -4,7 +4,7 @@ local Physics = GetService("Physics", "Physics")
 local Component = GetService("Component", "Component")
 local WorldSer = GetService("Entity")
 
-local Signal = require(package.ENG_PATH.."/Lib/Signal.lua")
+local Signal = require("@Engine/Lib/Signal.lua")
 local bit = bit
 
 local INHM = Enum({

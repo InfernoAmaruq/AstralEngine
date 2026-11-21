@@ -186,184 +186,93 @@ local conf = {
     },
 }
 
-local ZipTag = "ENGINE"
-
-local function HandleZipPath(Path)
-    local ZipEnd = Path:find("%.zip", 1, false)
-    if not ZipEnd then
-        return nil
-    end
-
-    ZipEnd = ZipEnd + 3
-
-    local ZipPath = Path:sub(1, ZipEnd)
-    local InnerPath = Path:sub(ZipEnd + 2)
-
-    if InnerPath == "" then
-        InnerPath = nil
-    end
-
-    return ZipPath, InnerPath
+local function quit_callback()
+  return 0
 end
+
+local ENG_VIRT = "@Engine"
+local SRC_VIRT = "@Src" -- game folder
 
 function lovr.boot()
     lovr.filesystem = require("lovr.filesystem")
-
-    local Normalize = lovr.filesystem.normalize
+    local fs = lovr.filesystem
 
     -- See if there's a ZIP archive fused to the executable, and set up the fused CLI if it exists
 
-    local bundle, root = lovr.filesystem.getBundlePath()
-    local fused = bundle and lovr.filesystem.mount(bundle, nil, true, root)
-
-    lovr.filesystem.isFused = function()
-        return fused
-    end
-
+    local fused = fs.isFused()
     local cli = lovr.arg and lovr.arg(arg)
 
-    -- Figure out source archive and main module.  CLI places source at arg[0]
+    local wd = fs.getWorkingDirectory()
+    local exe = fs.getExecutableFolder()
 
-    local PossiblePaths = {
-        "./Engine/",
-        "./ENGINE/",
-        "../Engine/",
-        "../ENGINE/",
-        "./",
-    }
+    local EnginePath = exe.."Engine"
+    local GamePath = exe.."Src"
 
-    arg.game = arg.game or arg[1] or "./GAMEFILE"
-
-    local game = arg.game
-    local path = arg.engine
-
-    local pre = "pre.lua"
-
-    local EXE = (lovr.filesystem.getExecutablePath() or root or bundle):gsub("\\", "/")
-    local EXEFOLD = EXE:gsub("[^/\\]+$", "")
-
-    _G.package.ENG_PATH = "/"
-    _G.package.GAME_PATH = "GAMEFILE"
-
-    local ok, Data = pcall(require, "meta")
-
-    local IsFused = fused
-
-    local Mounted, Failed
-    if not IsFused then
-        if path then
-            path = "/" .. Normalize(EXEFOLD .. path)
-            local Zip, Inner = HandleZipPath(path)
-
-            Inner = Inner or ""
-
-            if Zip then
-                Mounted, Failed = lovr.filesystem.mount(Zip, ZipTag)
-                if not Mounted then
-                    error("Failed to mount zip file! " .. Failed)
-                else
-                    print("MOUNTED:", Zip, ZipTag, #lovr.filesystem.getDirectoryItems(ZipTag))
-                end
-                path = ZipTag
-                pre = path .. "/pre.lua"
-
-                _G.package.ENG_PATH = path
-            else
-                Mounted, Failed = lovr.filesystem.mount(path)
-                _G.package.ENG_PATH = "Engine"
-            end
-        else
-            for _, v in ipairs(PossiblePaths) do
-                local p = (lovr.filesystem.filesystemType == "Unix" and "/" or "") .. Normalize(EXEFOLD .. v)
-
-                Mounted, Failed = lovr.filesystem.mount(p)
-
-                if Failed then
-                    print("failed to mount engine:", p, Failed)
-                end
-
-                if Mounted then
-                    path = v
-                    break
-                end
-            end
-        end
-    elseif not Data or (Data and not Data.Engine) then
-        Mounted = IsFused
-
-        if not lovr.filesystem.isFile("main.lua") then
-            for _, v in ipairs({ "Engine", "ENGINE" }) do
-                local IsDir = lovr.filesystem.isDirectory(v)
-                if IsDir then
-                    package.ENG_PATH = v
-                    break
-                end
-            end
-        end
-    elseif Data and Data.Engine then
-        Mounted = true
-        package.ENG_PATH = Data.Engine
+    if arg.engine then
+      EnginePath = fs.isAbsolute(arg.engine)
+    end
+    if arg.game or arg[1] then
+      local Path = arg.game or arg[1]
+      GamePath = fs.isAbsolute(Path) and Path or wd.."/"..Path
     end
 
-    package.GAME_PATH = Data and Data.Gamefile or package.GAME_PATH
+    -- first try mounting as a .zip
 
-    if not Mounted then
-        if path then
-            error(("Failed to mount engine path at: %s (%s)"):format(path, Failed))
-        else
-            local NormalizedPaths = {}
+    if fused and fs.mount(fs.getExecutablePath(),"/") then
+      print("MOUNTED")
+      print("ANNOY FLARE, CODE INCOMPLETE!")
+    else
+      local Eng, Err1 = fs.mount(EnginePath, ENG_VIRT)
+      local Game, Err2 = fs.mount(GamePath, SRC_VIRT)
 
-            for _, v in pairs(PossiblePaths) do
-                table.insert(NormalizedPaths, "/" .. Normalize(EXEFOLD .. v))
-            end
+      if not Eng then
+        print("FAILED TO MOUNT ENGINE:", Err1)
+      end
+      if not Game then
+        print("FAILED TO MOUNT GAME SOURCE:", Err2)
+      end
 
-            error(("Failed to mount engine path, searched:\n%s"):format(table.concat(NormalizedPaths, "\n")))
-        end
+      if not Game or not Eng then return quit_callback end
+
+      -- NTS: @Engine/Global/../ doesnt work, virtual filesystem doesnt resolve ../ operators nor ./
+      -- NTS 2: a stupid amount of / work perfectly fine
+
+      if not fs.isFile(ENG_VIRT.."/main.lua") then
+        print("No main.lua file inside engine folder/archive at:",EngineFolder)
+        return quit_callback
+      end
+      if not fs.isFile(ENG_VIRT.."/pre.lua") then
+        print("No pre.lua file inside engine folder/archive at:",EngineFolder)
+        return quit_callback
+      end
+
     end
 
-    if not lovr.filesystem.isFile(package.ENG_PATH .. "/main.lua") then
-        error("COULD NOT FIND main.lua")
-    end
+    -- load pre.lua
 
-    if path and path:sub(-1, -1) ~= "/" then
-        path = path .. "/"
-    end
-
-    -- Mount source archive, make sure it's got the main file, and load pre.lua
-
-    lovr.filesystem.setSource(path or lovr.filesystem.getExecutablePath())
-    if path ~= bundle and not fused then
-        lovr.filesystem.unmount(bundle)
-    end
-    if lovr.filesystem.isFile(package.ENG_PATH .. "/" .. pre) then
-        ok, failure = pcall(lovr.filesystem.load(package.ENG_PATH .. "/" .. pre))
-        if failure == -1 then
-            error("No game path has been provided")
-        end
-    end
+    local ok, err = pcall(fs.load(ENG_VIRT.."/pre.lua"))
     if ok and lovr.conf then
-        ok, failure = pcall(lovr.conf, conf)
+        ok, err = pcall(lovr.conf, conf)
+    end
+
+    if not ok then
+      print("Error loading pre.lua file:\n"..err)
+      return quit_callback
     end
 
     lovr._setConf(conf)
 
-    if IsFused and conf and conf.identity then
+    if fused and conf and conf.identity then
         conf.identity = "ASTR/" .. conf.identity
         -- lovr is weird, bundled files get saved to share/<identity> not share/astr/<identity>, so im forcing it to be the same here
     end
 
-    local SetTo = conf.identity
-
-    if conf.identity and lovr.filesystem.filesystemType == "Win" then
-        SetTo = conf.identity:gsub("/", "\\")
-    end
-
-    lovr.filesystem.setIdentity(SetTo, conf.saveprecedence)
+    lovr.filesystem.setIdentity(conf.identity, conf.saveprecedence)
 
     -- CLI gets a chance to use/modify conf and handle arguments
 
     if ok and cli then
-        ok, failure = pcall(cli, conf)
+        ok, err = pcall(cli, conf)
     end
 
     -- Boot!
@@ -386,6 +295,7 @@ function lovr.boot()
     if lovr.conf then
         lovr.conf = nil
     end
+    lovr.boot = nil
 
     if lovr.headset and conf.headset.connect then
         local ok, message = lovr.headset.connect()
@@ -398,31 +308,6 @@ function lovr.boot()
         end
     end
 
-    if lovr.filesystem then
-        local Os = lovr.system and lovr.system.getOS() or lovr.getOS()
-
-        local Win = "\\"
-        local Unix = "/"
-
-        if Os == "Windows" then
-            -- set paths
-
-            local GetRealDir = lovr.filesystem.getRealDirectory
-            lovr.filesystem.getRealDirectory = function(Path)
-                local Ret = GetRealDir(Path)
-                if not Ret then
-                    Ret = GetRealDir(Path, lovr.filesystem.toWindows(Path))
-                end
-                return Ret and Ret:gsub(Win, Unix)
-            end
-
-            local GetExe = lovr.filesystem.getExecutablePath
-            lovr.filesystem.getExecutablePath = function()
-                return GetExe():gsub(Win, Unix)
-            end
-        end
-    end
-
     if lovr.graphics then
         lovr.graphics.initialize()
     end
@@ -431,11 +316,12 @@ function lovr.boot()
         lovr.headset.start()
     end
 
-    if not ok and failure then
-        error(failure)
+    if not ok and err then
+        error(err)
+        return quit_callback
     end
 
-    local SearchAt = package.ENG_PATH .. "/main.lua"
+    local SearchAt ="@Engine/main.lua"
 
     require(SearchAt)
 
@@ -445,6 +331,9 @@ end
 function lovr.run()
     if lovr.timer then
         lovr.timer.step()
+    end
+    if lovr.load then
+      lovr.load()
     end
     return function()
         if lovr.headset then

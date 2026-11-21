@@ -687,18 +687,6 @@ foreach(path ${LOVR_RESOURCES})
   file(WRITE ${output} "const unsigned char ${identifier}[] = {${data}};\nconst unsigned int ${identifier}_len = sizeof(${identifier});\n")
 endforeach()
 
-if(NOT ANDROID)
-  add_custom_command(TARGET lovr POST_BUILD
-    WORKING_DIRECTORY "${LOVR_PROJECT}"
-    COMMAND ${CMAKE_COMMAND} -E tar c "${PROJECT_BINARY_DIR}/project.lovr" --format=zip .
-  )
-  if(APPLE AND LOVR_BUILD_BUNDLE)
-    add_custom_command(TARGET lovr POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy project.lovr lovr.app/Contents/Resources)
-  elseif(NOT EMSCRIPTEN)
-    add_custom_command(TARGET lovr POST_BUILD COMMAND ${CMAKE_COMMAND} -E cat project.lovr >> "$<TARGET_FILE:lovr>")
-  endif()
-endif()
-
 if(LOVR_VERSION_HASH)
   target_compile_definitions(${ASTRAL_TARGET} PRIVATE LOVR_VERSION_HASH=${LOVR_VERSION_HASH})
 endif()
@@ -717,7 +705,7 @@ endfunction()
 
 # Warnings
 if(NOT MSVC)
-  target_compile_options(lovr PRIVATE -Werror -Wreturn-type)
+  target_compile_options(astral PRIVATE -Werror -Wreturn-type)
 endif()
 
 # Platforms

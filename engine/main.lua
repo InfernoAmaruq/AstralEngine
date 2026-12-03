@@ -372,9 +372,8 @@ function lovr.run()
 
                 RETURNFIELD = RETURNFIELD..[[
                     local Window = WGetPass()
-                    if Headset or Window then
                         RunService.__TICK(501,1000,Headset or Window)
-                   ]]..CONCAT.."end \n Present()"
+                   ]]..CONCAT.."\n Present()"
 
             end
             @ifdef<Physics.Interpolate & Physics.InterpolAtRender>{

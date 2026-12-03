@@ -1,7 +1,6 @@
 #version 460
 
 #ifdef USE_ATOMICS
-// TODO: IMPLEMENT GL_EXT_shader_atomic_float
 #extension GL_EXT_shader_atomic_float : require
 #endif
 

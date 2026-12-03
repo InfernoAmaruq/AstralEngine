@@ -9,7 +9,7 @@ layout(location = 5) flat in int InstIndex;
 #else
 layout(location = 5) flat out int InstIndex;
 
-readonly buffer INSTANCE_Transform {
+layout(std430) readonly buffer INSTANCE_Transform {
     mat4 InstTransformData[];
 };
 

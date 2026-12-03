@@ -51,6 +51,11 @@ local Methods = {
     ShaderLock = function(State)
         self[FIELDS.__ShaderLock] = State
     end,
+    SetBoundingBox = function(self, ...)
+        local DrawTable = Renderer.DrawTable
+
+        DrawTable.SetBoundingBox(self[3], self[4], self[6],...)
+    end,
     Update = function(self, Material, Solid, GeometryHash, DrawType, Shader)
         local bit = bit
         local OldSolid, OldMaterial, OldGeometryHash, OldDrawType, OldShader = unpack(self, 2, 6)
@@ -97,10 +102,10 @@ local Methods = {
             elseif not HadTransparent and DoTransparent then
                 DrawTable.AddToStack(Entity, false, Material, GeometryHash, DrawType, Shader)
             elseif
-                (OldMaterial ~= Material or DrawType ~= OldDrawType or OldGeometryHash ~= GeometryHash)
+                (OldMaterial ~= Material or DrawType ~= OldDrawType or OldGeometryHash ~= GeometryHash or OldShader ~= Shader)
                 and DoTransparent
             then
-                DrawTable.RemoveFromStack(Entity, false, OldMaterial, OldGeometryHash, Shader)
+                DrawTable.RemoveFromStack(Entity, false, OldMaterial, OldGeometryHash, OldShader)
                 DrawTable.AddToStack(Entity, false, Material, GeometryHash, DrawType, Shader)
             end
 
@@ -109,9 +114,9 @@ local Methods = {
             elseif not HadSolid and DoSolid then
                 DrawTable.AddToStack(Entity, true, Material, GeometryHash, DrawType, Shader)
             elseif
-                (OldMaterial ~= Material or DrawType ~= OldDrawType or OldGeometryHash ~= GeometryHash) and DoSolid
+                (OldMaterial ~= Material or DrawType ~= OldDrawType or OldGeometryHash ~= GeometryHash or OldShader ~= Shader) and DoSolid
             then
-                DrawTable.RemoveFromStack(Entity, true, OldMaterial, OldGeometryHash, Shader)
+                DrawTable.RemoveFromStack(Entity, true, OldMaterial, OldGeometryHash, OldShader)
                 DrawTable.AddToStack(Entity, true, Material, GeometryHash, DrawType, Shader)
             end
         end

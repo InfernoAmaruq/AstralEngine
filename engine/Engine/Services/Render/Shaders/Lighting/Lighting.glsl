@@ -19,7 +19,7 @@ struct PaddedLight {
 
 uniform int Light_LightCount;
 
-readonly buffer Lighting_Data {
+layout(std430) readonly buffer Lighting_Data {
     PaddedLight Light_LightData[];
 };
 
@@ -237,11 +237,11 @@ vec3 lighting_getLights(const Surface s){
 
 	switch(l.type){
 		case LIGHTTYPE_DIRECTIONAL:
-			distAtt = 1;
-			diff = l.direction; // prolly wont work right with shadows..
-			break;
+      distAtt = 1;
+      diff = l.direction; // prolly wont work right with shadows..
+      break;
 		case LIGHTTYPE_SPOT:
-            diff = l.position - PositionWorld;
+      diff = l.position - PositionWorld;
 			float distSqr = dot(diff, diff);
 
 			if (distSqr > l.rad2) continue;
@@ -256,7 +256,7 @@ vec3 lighting_getLights(const Surface s){
 
 			spot = pow(smoothed,h);
 
-            break;
+      break;
 		case LIGHTTYPE_POINT:
 			diff = l.position - PositionWorld;
 			distSqr = dot(diff, diff);
@@ -268,6 +268,7 @@ vec3 lighting_getLights(const Surface s){
 
 			break;
 		case LIGHTTYPE_SURFACE:
+      // this needs early exit since it handles its own color
 			diff = l.position - PositionWorld;
 			distSqr = dot(diff,diff);
 
@@ -306,7 +307,7 @@ vec3 lighting_getLights(const Surface s){
 
 			continue;
 			break;
-        }
+      }
 
         // do color
 

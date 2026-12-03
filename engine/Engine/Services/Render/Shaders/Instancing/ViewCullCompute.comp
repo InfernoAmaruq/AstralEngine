@@ -1,0 +1,43 @@
+#ifndef VCC_COMPUTE_SIZE
+#define VCC_COMPUTE_SIZE 64
+#endif
+
+layout(local_size_x = VCC_COMPUTE_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(packed) buffer IndirectDraw {
+  uint indexCount;
+  uint instanceCount;
+  uint firstIndex;
+  int  vertexOffset;
+  uint firstInstance;
+};
+
+uniform uint objectCount;
+
+layout(std430) readonly buffer INSTANCE_Transform {
+    mat4 InstTransformData[];
+};
+
+readonly buffer INSTANCE_Scale {
+    vec3 Material_ObjectScaleInstanced[];
+};
+
+layout(std430) readonly buffer BoundingBox {
+  float Extent[];
+};
+
+layout(std430) buffer idxList {
+  uint indexList[];
+};
+
+void lovrmain(){
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= objectCount) return;
+
+  atomicAdd(instanceCount, 1u);
+  indexCount = 7056u;
+  //instanceCount = 1000u;
+  firstIndex = 0;
+  vertexOffset = 0;
+  firstInstance = 0;
+}

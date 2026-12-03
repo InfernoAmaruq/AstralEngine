@@ -194,12 +194,13 @@ local function RebuildTextures(self, w, h, d)
     -- geometry canvases
 
     Canvas.samples = 4
-    Canvas.depth = self[9]
+    Canvas.depth = { texture = self[9], readonly = false }
     Canvas[3] = nil
 
     Canvas[1], Canvas[2] = self[5], self[11]
     self[32]:setCanvas(Canvas)
     Canvas[1], Canvas[2] = self[3], self[7]
+    Canvas.depth.readonly = true
     self[33]:setCanvas(Canvas)
 
     self[41], self[42] = w, h
@@ -325,7 +326,7 @@ local EventBound = false
 
 Camera.New = function(Input, Entity, Sink)
     Scheduler.PushSyncBlock()
-    if not EventBound then
+    if not EventBound and AstralEngine.Signals.OnWindowResize then
         AstralEngine.Signals.OnWindowResize:Connect(function(w, h, d)
             for _, v in pairs(Component.Components.Camera.Storage) do
                 if v[47] then
@@ -343,7 +344,13 @@ Camera.New = function(Input, Entity, Sink)
 
     local self = table.new(47, 0)
 
-    local W, H = (Input.Resolution or vec2(AstralEngine.Window.GetWindowDimensions())):unpack()
+    local W, H
+    if AstralEngine.Window and AstralEngine.Window.GetWindowDimensions then
+      -- is nil on headless
+      W, H = (Input.Resolution or vec2(AstralEngine.Window.GetWindowDimensions())):unpack()
+    else
+      W, H = (AstralEngine.Assert(Input.Resolution, "No resolution provided for camera. Cannot infer from window size.","CAMERA")):unpack()
+    end
 
     -- // ALLOCATE TEXTURES
     local CameraTexture = GetTexture(self, W, H, TEX_DATA_CAMERA_TEXTURE, Indexes.TextureCamera)
@@ -371,11 +378,15 @@ Camera.New = function(Input, Entity, Sink)
 
     -- // ALLOCATE PASSES
 
+    local DepthTexDat = {texture = DepthTexture, readonly = false}
+
     local CameraPass = AstralEngine.Graphics.NewPass({ CameraTexture, samples = 1, depth = false })
 
-    local OIT_SolidPass = AstralEngine.Graphics.NewPass({ OIT_Solid, NormalTexture, depth = DepthTexture, samples = 4 })
+    local OIT_SolidPass = AstralEngine.Graphics.NewPass({ OIT_Solid, NormalTexture, depth = DepthTexDat, samples = 4 })
+
+    DepthTexDat.readonly = true
     local OIT_TransparentPass =
-        AstralEngine.Graphics.NewPass({ OIT_Transparent, OIT_Reveal, depth = DepthTexture, samples = 4 })
+        AstralEngine.Graphics.NewPass({ OIT_Transparent, OIT_Reveal, depth = DepthTexDat, samples = 4 })
     OIT_TransparentPass:setClear({ { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, depth = false }) -- do not clear depth, we wanna reuse depth from solid pass
 
     local CompositePass =

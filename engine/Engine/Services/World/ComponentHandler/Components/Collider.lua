@@ -259,6 +259,8 @@ function Collider.New(DATA, e)
         local MeshComponent = Component.GetComponent(e, "Mesh")
         local Mesh = DATA.Mesh or ( MeshComponent and MeshComponent.Mesh )
 
+        -- also check "Shape" component!
+
         if not Type then
             if Mesh then
                 Type = Enum.ColliderShape.Convex

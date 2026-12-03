@@ -44,3 +44,8 @@ vec4 OIT_Unpack(inout float Depth, inout vec3 Normal){
 
     return vec4(Solid * (1.0 - TransAlpha) + TransColor * TransAlpha,1.0);
 }
+
+vec3 OIT_GetSolid(){
+  ivec2 iUI = ivec2(UV.xy * Resolution);
+  return vec3(0);
+}

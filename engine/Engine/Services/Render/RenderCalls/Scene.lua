@@ -29,13 +29,7 @@ local BlurShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Ca
 
 local FinalShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/Finalise.glsl")
 
-local MainShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "Camera/Camera.glsl", {
-    Defines = {
-        Fragment = {
-            MAX_LIGHTS = 256,
-        },
-    },
-})
+local MainShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "Camera/Camera.glsl")
 
 --- > COMPUTE SHADERS
 
@@ -46,7 +40,12 @@ if not Success then
     Data.Defines.USE_ATOMICS = nil
     ExtractSHShader = ShaderService.NewShader(Enum.ShaderType.Compute, "PBR/GetSH.comp", Data)
 end
+
 Data = nil
+
+local ViewCullShader = ShaderService.NewShader(Enum.ShaderType.Compute, "Instancing/ViewCullCompute.comp")
+
+local LightCullShader = nil -- TODO
 
 -- > GET PRECOMPUTED ASSETS
 
@@ -62,11 +61,21 @@ SSAO_Noise_Image:release()
 
 local BlurSampler = lovr.graphics.newSampler({ wrap = "clamp" })
 
+local ViewcullPass = lovr.graphics.newPass({depth = false})
+Renderer.PassStorage.AddPass(false, ViewcullPass, 1)
+
 -- > MAIN SHADER METHODS
 
 local BFI_Transform = "mat4"
 local BFI_Material = "mat4"
 local BFI_Scale = "vec3"
+local BFI_IndirectDrawCall = {
+  { name = 'indexCount', type = 'u32' },
+  { name = 'instanceCount', type = 'u32' },
+  { name = 'firstIndex', type = 'u32' },
+  { name = 'vertexOffset', type = 'i32' },
+  { name = 'firstInstance', type = 'u32' }
+}
 
 -- > HANDLE RENDERING DATA
 -- >> STACK
@@ -276,6 +285,40 @@ local function Dequeue(Table, Entity)
     Table.State = GTS_NEEDS_UPDATE
 end
 
+local BB_FORMAT = {"float", layout = "std140"}
+local TempBBTable = {0,0,0,0,0,0}
+local EMPTY_BB = lovr.graphics.newBuffer(BB_FORMAT, TempBBTable)
+function DrawTable.SetBoundingBox(Material, GeometryHash, Shader, ...)
+  for i = 1, 2 do
+    local SubTable = i == 1 and DrawTable.Solid or DrawTable.Transparent
+
+    Shader = Shader or MainShader
+
+    local ST = SubTable[Shader]
+    if ST then
+      Material = Material or false
+      local MT = ST[Material]
+      if MT then
+        local Geom = MT[GeometryHash]
+        if Geom then
+
+          for j = 1, 6 do
+            local n = select(j,...)
+            TempBBTable[j] = n or -1
+          end
+
+          if Geom.BoundingBox then
+            Geom.BoundingBox:setData(TempBBTable)
+          else
+            Geom.BoundingBox = lovr.graphics.newBuffer(BB_FORMAT,TempBBTable)
+          end
+
+        end
+      end
+    end
+  end
+end
+
 function DrawTable.AddToStack(Entity, IsSolid, Material, GeometryHash, DrawType, Shader)
     local SubTable = IsSolid and DrawTable.Solid or DrawTable.Transparent
 
@@ -285,21 +328,21 @@ function DrawTable.AddToStack(Entity, IsSolid, Material, GeometryHash, DrawType,
 
     local LookUpShader = ShaderRegistry[Shader]
     if not LookUpShader then
-        AstralEngine.Log(
-            "Shader "
-            .. tostring(Shader)
-            .. " is missing from shader registy. Objects with this shader will not be drawn",
-            "warn",
-            "Renderer"
-        )
-
-        local Manifest = Shader.Manifest
-        if IsSolid and not Manifest.SolidPipeline then
-            return
-        end
-        if not IsSolid and not Manifest.TransparentPipeline then
-            return
-        end
+      AstralEngine.Log(
+          "Shader "
+          .. tostring(Shader)
+          .. " is missing from shader registy. Objects with this shader will not be drawn",
+          "warn",
+          "Renderer"
+      )
+    else
+      local Manifest = LookUpShader.Manifest
+      if IsSolid and not Manifest.SolidPipeline then
+          return
+      end
+      if not IsSolid and not Manifest.TransparentPipeline then
+          return
+      end
     end
 
     local ShaderTable = SubTable[Shader] or {}
@@ -407,7 +450,6 @@ end
 
 local function DrawTableFix(Table, Where, Key, Shader)
     -- this will be called if the table needs repairs or changes to be made
-    -- nts: do not forget to check if the Type of geometry has a bulk function before allocating
 
     local ShaderTable = ShaderRegistry[Shader]
     local Manifest = ShaderTable.Manifest
@@ -435,7 +477,7 @@ local function DrawTableFix(Table, Where, Key, Shader)
         local ShaderUpdated = Manifest.EntityChanged
 
         if ShaderUpdated then
-            ShaderUpdated(Table, Queue, i, v)
+            ShaderUpdated(Table, Queue)
         end
 
         local RT = CompReg.RenderTarget.Storage
@@ -476,12 +518,12 @@ local function DrawTableFix(Table, Where, Key, Shader)
                     NewObj[9] = -1
                 end
 
-                if Idx == Top then
+                if Idx == Top and Inst then
                     Table[Top] = nil
                     T_Transform[Top] = nil
                     T_Mat[Top] = nil
                     T_Scale[Top] = nil
-                else
+                elseif Idx ~= Top then
                     local TopEnt = Table[Top]
                     Table[Top] = nil
 
@@ -527,10 +569,13 @@ local function DrawTableFix(Table, Where, Key, Shader)
                 Table.GPU_Transform:release()
                 Table.GPU_Material:release()
                 Table.GPU_Scale:release()
+                Table.GPU_Indirect:release()
+
+                Table.GPU_Indirect = nil
+                Table.GPU_Transform = nil
+                Table.GPU_Material = nil
+                Table.GPU_Scale = nil
             end
-            Table.GPU_Transform = nil
-            Table.GPU_Material = nil
-            Table.GPU_Scale = nil
 
             Table.InstTransformData = nil
             Table.Material_MatrixInstanced = nil
@@ -609,6 +654,7 @@ local function DrawTableFix(Table, Where, Key, Shader)
         Table.GPU_Transform = NewBuffer(BFI_Transform, Alloc)
         Table.GPU_Material = NewBuffer(BFI_Material, Alloc)
         Table.GPU_Scale = NewBuffer(BFI_Scale, Alloc)
+        Table.GPU_Indirect = NewBuffer(BFI_IndirectDrawCall) -- Alloc size doesnt matter here. Also why we dont reallocate it
 
         Table.AllocSize = Alloc
 
@@ -668,6 +714,12 @@ local function GetDrawFunc(IsSolid)
         local ShaderList = ShaderList
         local ShaderManifest = ShaderManifest
 
+        local ViewcullPass = ViewcullPass
+        if IsSolid then
+          ViewcullPass:reset()
+          ViewcullPass:setShader(ViewCullShader)
+        end
+
         for CamId = 1, CamCount do
             local EntId = Cameras[CamId]
             local Camera = CSCamera[EntId]
@@ -691,7 +743,8 @@ local function GetDrawFunc(IsSolid)
                 Pass:setViewPose(1, TransformMatrix)
                 Pass:setProjection(1, Projection)
                 Pass:setFaceCull(Culling)
-                Pass:setViewCull(Camera[45])
+                local DoViewCull = Camera[45]
+                Pass:setViewCull(DoViewCull)
 
                 local EnvComponent = CSEnv[EntId]
                 local Buff1, Buff2, Skybox
@@ -782,6 +835,20 @@ local function GetDrawFunc(IsSolid)
                                 if ShouldContinue then
                                     local Functions = FunctionRegistry[GeometryTable.Type]
                                     if CanBeInstanced and GeometryTable.IsInstanced and Functions.Bulk then
+
+                                        if DoViewCull then
+                                          ViewcullPass:send("INSTANCE_Transform", GeometryTable.GPU_Transform)
+                                          ViewcullPass:send("INSTANCE_Scale", GeometryTable.GPU_Scale)
+
+                                          GeometryTable.GPU_Indirect:clear()
+
+                                          ViewcullPass:send("IndirectDraw",GeometryTable.GPU_Indirect)
+                                          local Top = GeometryTable.Top
+                                          ViewcullPass:send("objectCount",Top)
+                                          local Groups = math.ceil((Top + 63) / 64)
+                                          ViewcullPass:compute(Groups,1,1)
+                                        end
+
                                         Pass:send("IsInstanced", true)
 
                                         Pass:send("INSTANCE_Transform", GeometryTable.GPU_Transform)
@@ -953,11 +1020,9 @@ function Renderer.Composite()
         MainPass:send("Bloom", Camera[21])
 
         local Env = CSEnv[Entity]
-        if Env then
-            MainPass:send("gamma", Env[12])
-            MainPass:send("exposure", Env[13])
-            MainPass:send("saturation", Env[14])
-        end
+        MainPass:send("gamma", Env and Env[12] or 1)
+        MainPass:send("exposure", Env and Env[13] or 1)
+        MainPass:send("saturation", Env and Env[14] or 1)
 
         MainPass:fill(Camera[29])
     end

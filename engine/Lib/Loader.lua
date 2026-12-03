@@ -126,5 +126,7 @@ package.loaders[3] = function(_,RealPath) -- dynamic lib loader
     error("Cannot open a dynamic library from within a .zip file",2)
   end
 
-  return package.loadlib(P.."/"..Path,"luaopen_"..FileName), RealPath
+  local Loaded = package.loadlib(OSPath, "luaopen_"..FileName)
+
+  return Loaded, OSPath
 end

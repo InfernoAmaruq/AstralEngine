@@ -41,8 +41,6 @@ end
 
 RecursiveAssign(ConfigTable, CoreConfig)
 
-AstralEngine.Window = {}
-
 AstralEngine.Config = ConfigTable
 
 function lovr.conf(t)

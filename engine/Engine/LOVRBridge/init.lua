@@ -231,6 +231,7 @@ end
 LVRB.LoadWindow = function()
     local Sig = require("@Engine/Lib/Signal")
 
+    AstralEngine.Window = {}
     AstralEngine.Signals.OnFocusChanged = Sig.new(true)
 
     AstralEngine.Window.SetSize = lovr.system.setWindowSize

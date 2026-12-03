@@ -3,11 +3,14 @@ local Component = GetService("Component")
 local EmptySkybox = AstralEngine.Graphics.NewTexture(1, 1, 6, {type = "cube"})
 
 local Environment = { Name = "Environment" }
+local Format = { "vec3", layout = "std430" }
 
 Environment.Userdata = {
     EmptySkybox = EmptySkybox,
-    EmptyBuffer = lovr.graphics.newBuffer("vec3", 9),
+    EmptyBuffer = lovr.graphics.newBuffer(Format, 9),
 }
+
+Environment.Userdata.EmptyBuffer:setData({1,1,1})
 
 local Indexes = {
     Skybox = 1,
@@ -69,8 +72,6 @@ local Mt = {
     end,
 }
 
-local Format = { "vec3", layout = "std430" }
-
 Environment.New = function(Data, Entity)
     local self = {}
 
@@ -84,7 +85,8 @@ Environment.New = function(Data, Entity)
     self[2] = Data.UseSkyboxHarmonics == nil and true or Data.UseSkyboxHarmonics
 
     for i = Indexes.Ambient, Indexes.Ambient + 8 do
-        self[i] = Vec3(0, 0, 0)
+        local v = i == 1 and 1 or 0
+        self[i] = Vec3(v)
     end
 
     self[Indexes.Gamma] = Data.Gamma or 1
@@ -95,6 +97,7 @@ Environment.New = function(Data, Entity)
     self.__UpdateBuffers = Skybox ~= EmptySkybox and true or false
 
     self.UserHarmonics = lovr.graphics.newBuffer(Format, 9)
+    self.UserHarmonics:setData(self,1,Indexes.Ambient,9)
 
     return setmetatable(self, Mt)
 end

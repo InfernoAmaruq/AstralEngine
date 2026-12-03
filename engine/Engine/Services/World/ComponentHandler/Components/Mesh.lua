@@ -8,6 +8,7 @@ local MeshId = Render.NewGeometryType(function(Pass, Geom)
     local EmptyMatrix = M.Userdata.EmptyMatrix
 
     local Mesh = Geom.Hash
+    local Send = Pass.send
 
     for i = 1, Geom.Top do
         local Ent = Geom[i]
@@ -15,16 +16,16 @@ local MeshId = Render.NewGeometryType(function(Pass, Geom)
         local Transform = TransformStorage[Ent]
 
         if Mat then
-            Pass:send("Material_Matrix", Mat[9])
-            Pass:send("Material_ObjectScale", Transform[5])
+            Send(Pass, "Material_Matrix", Mat[9])
+            Send(Pass, "Material_ObjectScale", Transform[5])
         else
-            Pass:send("Material_Matrix", EmptyMatrix)
+            Send(Pass, "Material_Matrix", EmptyMatrix)
         end
 
         Pass:mesh(Mesh, Transform[3])
     end
 end, function(Pass, Geom)
-    Pass:draw(Geom.Hash, nil, Geom.Top)
+    Pass:mesh(Geom.Hash, Geom.GPU_Indirect, 1)
 end)
 
 local Mesh = {}
@@ -38,6 +39,9 @@ local Mt = {
             local Flag = self.__RenderTypePtr.Flags.Param_Old
             self.__RenderTypePtr:Update(Flag, Flag, v or 0, Flag, Flag)
             self.__RenderTypePtr.__Enabled = not not v
+            if v then
+              self.__RenderTypePtr:SetBoundingBox(v:getBoundingBox())
+            end
         end
     end,
     __index = function(self, k)
@@ -73,6 +77,10 @@ Mesh.New = function(Data, Ent, ShouldSink)
         Material = false,
         Enabled = not not self[1],
     })
+
+    if self[1] then
+      self.__RenderTypePtr:SetBoundingBox(self[1]:getBoundingBox())
+    end
 
     return setmetatable(self, Mt)
 end

@@ -139,10 +139,10 @@ function Shapes.NewShape(ShapeType, Config)
     if ShapeType.Value <= 4 then
         Shape = RawPhys["new" .. TypeToShapeName[ShapeType]]()
     else
-        local Mesh = Config.Mesh
+        local Mesh = Config and Config.Mesh
         IsMesh = true
 
-        Shape = RawPhys["new" .. TypeToShapeName[ShapeType]](Mesh, Config.Size)
+        Shape = RawPhys["new" .. TypeToShapeName[ShapeType]](Mesh, Config and Config.Size)
     end
 
     AstralEngine.Assert(Shape, "Failed to create shape!", "PHYSICS")

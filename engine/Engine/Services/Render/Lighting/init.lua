@@ -8,7 +8,7 @@ local CacheTable = table.new(256, 0)
 local LightCount = 0
 Lighting.LightCount = 0
 
-local LightBuffer = lovr.graphics.newBuffer(MainBufferFormat)
+local LightBuffer = lovr.graphics.newBuffer(MainBufferFormat, 256)
 Lighting.LightBuffer = LightBuffer
 
 Lighting.LTCTexture = GetService("AssetService").NewTexture("ltc_mat.dds", { linear = true })
@@ -49,7 +49,7 @@ Lighting.AddLight = function(LightEntity, EarlyLightComponent)
         Lighting.LightCount = LightCount
     end
 
-    local Tab = CacheTable or table.new(20, 0)
+    local Tab = CacheTable[Id] or table.new(20, 0)
     CacheTable[Id] = Tab
 
     Tab[1], Tab[2], Tab[3] = Pos:unpack()
@@ -76,7 +76,7 @@ Lighting.AddLight = function(LightEntity, EarlyLightComponent)
         end
     end
 
-    LightBuffer:setData(CacheTable, 1, 1, LightCount)
+    LightBuffer:setData(CacheTable)
 end
 
 Lighting.UpdateLight = function(E)

@@ -1,13 +1,12 @@
 local Component = GetService("Component")
 local Render = GetService("Renderer")
 
-local MeshId = Render.NewGeometryType(function(Pass, Geom)
+local MeshId = Render.NewGeometryType(function(Pass, Geom, Mesh)
     local TransformStorage = Component.Components.Transform.Storage
     local M = Component.Components.Material
     local MatStorage = M.Storage
     local EmptyMatrix = M.Userdata.EmptyMatrix
 
-    local Mesh = Geom.Hash
     local Send = Pass.send
 
     for i = 1, Geom.Top do
@@ -24,12 +23,31 @@ local MeshId = Render.NewGeometryType(function(Pass, Geom)
 
         Pass:mesh(Mesh, Transform[3])
     end
-end, function(Pass, Geom)
-    Pass:mesh(Geom.Hash, Geom.GPU_Indirect, 1)
+end, function(Pass, Geom, Mesh, IsCulled)
+    if IsCulled then
+        Pass:mesh(Mesh, Geom.GPU_Indirect, 1)
+    else
+        Pass:draw(Mesh, nil, Geom.Top)
+    end
 end)
+
+local TempViewcullTable = {} -- nothing upstream keeps a reference to it so its safe to recycle
 
 local Mesh = {}
 Mesh.Name = "Mesh"
+
+local function PopulateViewcullTable(M)
+    local mx, Mx, my, My, mz, Mz = M:getBoundingBox()
+
+    TempViewcullTable[1] = mx or nil
+    TempViewcullTable[2] = Mx or nil
+    TempViewcullTable[3] = my or nil
+    TempViewcullTable[4] = My or nil
+    TempViewcullTable[5] = mz or nil
+    TempViewcullTable[6] = Mz or nil
+
+    TempViewcullTable.IndexCount = M:getIndexCount() or nil
+end
 
 local Mt = {
     __newindex = function(self, k, v)
@@ -40,7 +58,8 @@ local Mt = {
             self.__RenderTypePtr:Update(Flag, Flag, v or 0, Flag, Flag)
             self.__RenderTypePtr.__Enabled = not not v
             if v then
-              self.__RenderTypePtr:SetBoundingBox(v:getBoundingBox())
+              PopulateViewcullTable(v)
+              self.__RenderTypePtr:SetViewcullData(TempViewcullTable)
             end
         end
     end,
@@ -79,7 +98,8 @@ Mesh.New = function(Data, Ent, ShouldSink)
     })
 
     if self[1] then
-      self.__RenderTypePtr:SetBoundingBox(self[1]:getBoundingBox())
+      PopulateViewcullTable(self[1])
+      self.__RenderTypePtr:SetViewcullData(TempViewcullTable)
     end
 
     return setmetatable(self, Mt)

@@ -3,8 +3,8 @@
 #include "Lighting/Lighting.glsl"
 
 uniform textureCube PBR_EnvMap;
-buffer readonly PBR_SphericalHarmonics { vec3 PBR_SH[9]; };
-buffer readonly PBR_SphericalHarmonics_User { vec3 PBR_SH_U[9]; };
+layout(set = 0) buffer readonly PBR_SphericalHarmonics { vec3 PBR_SH[9]; };
+layout(set = 0) buffer readonly PBR_SphericalHarmonics_User { vec3 PBR_SH_U[9]; };
 
 Surface PBR_GetSurface(inout vec4 CurrentColor){
     Surface s = getMaterialSurface();

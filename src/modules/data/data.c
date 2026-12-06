@@ -2,6 +2,7 @@
 #include "lib/miniz/miniz_tinfl.h"
 #include "lib/sdefl/sdefl.h"
 #include "util.h"
+#include <limits.h>
 #include <threads.h>
 
 static thread_local struct sdefl sdefl;

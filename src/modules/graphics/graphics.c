@@ -5376,6 +5376,10 @@ bool lovrMeshGetIndices(Mesh* mesh, void** indices, uint32_t* count, DataType* t
   return true;
 }
 
+uint32_t lovrMeshGetIndexCount(Mesh* mesh){
+  return mesh->indexCount;
+}
+
 void* lovrMeshSetIndices(Mesh* mesh, uint32_t count, DataType type) {
   const DataField* format = mesh->indexBuffer ? mesh->indexBuffer->info.format : NULL;
 

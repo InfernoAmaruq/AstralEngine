@@ -1,7 +1,3 @@
-#ifndef MAX_LIGHTS
-#define MAX_LIGHTS 256
-#endif
-
 #define LIGHTTYPE_POINT 0
 #define LIGHTTYPE_SPOT 1
 #define LIGHTTYPE_SURFACE 2
@@ -19,7 +15,7 @@ struct PaddedLight {
 
 uniform int Light_LightCount;
 
-layout(std430) readonly buffer Lighting_Data {
+layout(set = 0, std430) readonly buffer Lighting_Data {
     PaddedLight Light_LightData[];
 };
 

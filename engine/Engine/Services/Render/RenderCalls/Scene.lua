@@ -69,6 +69,7 @@ Renderer.PassStorage.AddPass(false, ViewcullPass, 1)
 local BFI_Transform = "mat4"
 local BFI_Material = "mat4"
 local BFI_Scale = "vec3"
+local BFI_IndexList = "u32"
 local BFI_IndirectDrawCall = {
   { name = 'indexCount', type = 'u32' },
   { name = 'instanceCount', type = 'u32' },
@@ -76,6 +77,8 @@ local BFI_IndirectDrawCall = {
   { name = 'vertexOffset', type = 'i32' },
   { name = 'firstInstance', type = 'u32' }
 }
+
+local Indirect_Reset = { indexCount = 0, instanceCount = 0, firstIndex = 0, vertexOffset = 0, firstInstance = 0} -- indexCount *will* be written to between draws
 
 -- > HANDLE RENDERING DATA
 -- >> STACK
@@ -179,8 +182,9 @@ local function SortShaders()
 
     ShaderListTop = #ShaderList
     for i = 1, ShaderListTop do
-        ShaderManifest[i] = ShaderList[i].Manifest
-        ShaderList[i] = ShaderList[i].Shader
+        local s = ShaderList[i]
+        ShaderManifest[i] = s.Manifest
+        ShaderList[i] = s.SubShaders
     end
 end
 
@@ -218,6 +222,27 @@ function Renderer.BindShaderPipeline(Name, Shader, Config)
     RegistryInfo.Name = Name
     RegistryInfo.Shader = Shader
 
+    local Flags = {
+      PASS_TRANSPARENT = true,
+      PIPELINE_INSTANCED = false,
+      PIPELINE_LOOKUP_INDEX = false,
+    }
+
+    RegistryInfo.SubShaders = {}
+
+    RegistryInfo.SubShaders.S = Shader
+
+    RegistryInfo.SubShaders.T = Shader:clone(Flags)
+    Flags.PIPELINE_INSTANCED = true
+    RegistryInfo.SubShaders.TI = Shader:clone(Flags)
+    Flags.PIPELINE_LOOKUP_INDEX = true
+    RegistryInfo.SubShaders.TIL = Shader:clone(Flags)
+
+    Flags.PASS_TRANSPARENT = false
+    RegistryInfo.SubShaders.SIL = Shader:clone(Flags)
+    Flags.PIPELINE_LOOKUP_INDEX = false
+    RegistryInfo.SubShaders.SI = Shader:clone(Flags)
+
     ShaderRegistry[Shader] = RegistryInfo
 
     SortShaders()
@@ -226,6 +251,7 @@ end
 function Renderer.UnbindShaderPipeline(Name)
     for i, v in pairs(ShaderRegistry) do
         if v.Name == Name then
+            ShaderRegistry[i].SubShaders = nil
             ShaderRegistry[i] = nil
 
             if DrawTable.Solid[v.Shader] or DrawTable.Transparent[v.Shader] then
@@ -285,37 +311,27 @@ local function Dequeue(Table, Entity)
     Table.State = GTS_NEEDS_UPDATE
 end
 
-local BB_FORMAT = {"float", layout = "std140"}
-local TempBBTable = {0,0,0,0,0,0}
-local EMPTY_BB = lovr.graphics.newBuffer(BB_FORMAT, TempBBTable)
-function DrawTable.SetBoundingBox(Material, GeometryHash, Shader, ...)
-  for i = 1, 2 do
-    local SubTable = i == 1 and DrawTable.Solid or DrawTable.Transparent
+local BB_FORMAT = {"f32", stride = 4}
 
-    Shader = Shader or MainShader
+local CachedBoundingBoxes = setmetatable({},{__mode = "k"})
 
-    local ST = SubTable[Shader]
-    if ST then
-      Material = Material or false
-      local MT = ST[Material]
-      if MT then
-        local Geom = MT[GeometryHash]
-        if Geom then
+function DrawTable.SetViewcullData(Geo,Dat)
+  local BoxCache = CachedBoundingBoxes[Geo]
 
-          for j = 1, 6 do
-            local n = select(j,...)
-            TempBBTable[j] = n or -1
-          end
+  if Dat then
+    if not BoxCache then
+      BoxCache = {
+        BoundingBox = lovr.graphics.newBuffer(BB_FORMAT, 6),
+        ObjIdxCount = 0
+      }
 
-          if Geom.BoundingBox then
-            Geom.BoundingBox:setData(TempBBTable)
-          else
-            Geom.BoundingBox = lovr.graphics.newBuffer(BB_FORMAT,TempBBTable)
-          end
-
-        end
-      end
+      CachedBoundingBoxes[Geo] = BoxCache
     end
+
+    BoxCache.ObjIdxCount = Dat.IndexCount
+    BoxCache.BoundingBox:setData(Dat,1,1,6)
+  elseif BoxCache then
+    CachedBoundingBoxes[Geo] = nil
   end
 end
 
@@ -570,11 +586,13 @@ local function DrawTableFix(Table, Where, Key, Shader)
                 Table.GPU_Material:release()
                 Table.GPU_Scale:release()
                 Table.GPU_Indirect:release()
+                Table.GPU_IdxList:release()
 
                 Table.GPU_Indirect = nil
                 Table.GPU_Transform = nil
                 Table.GPU_Material = nil
                 Table.GPU_Scale = nil
+                Table.GPU_IdxList = nil
             end
 
             Table.InstTransformData = nil
@@ -603,6 +621,7 @@ local function DrawTableFix(Table, Where, Key, Shader)
         Table.GPU_Material:release()
         Table.GPU_Scale:release()
         Table.GPU_Transform:release()
+        Table.GPU_IdxList:release()
 
         local NewBuffer = lovr.graphics.newBuffer
         local Alloc = Table.Top * ALLOCATION_STEP
@@ -617,6 +636,7 @@ local function DrawTableFix(Table, Where, Key, Shader)
         Table.GPU_Transform = NewBuffer(BFI_Transform, Alloc)
         Table.GPU_Material = NewBuffer(BFI_Material, Alloc)
         Table.GPU_Scale = NewBuffer(BFI_Scale, Alloc)
+        Table.GPU_IdxList = NewBuffer(BFI_IndexList, Alloc)
 
         Table.AllocSize = Alloc
 
@@ -654,6 +674,8 @@ local function DrawTableFix(Table, Where, Key, Shader)
         Table.GPU_Transform = NewBuffer(BFI_Transform, Alloc)
         Table.GPU_Material = NewBuffer(BFI_Material, Alloc)
         Table.GPU_Scale = NewBuffer(BFI_Scale, Alloc)
+        Table.GPU_IdxList = NewBuffer(BFI_IndexList, Alloc)
+
         Table.GPU_Indirect = NewBuffer(BFI_IndirectDrawCall) -- Alloc size doesnt matter here. Also why we dont reallocate it
 
         Table.AllocSize = Alloc
@@ -744,7 +766,13 @@ local function GetDrawFunc(IsSolid)
                 Pass:setProjection(1, Projection)
                 Pass:setFaceCull(Culling)
                 local DoViewCull = Camera[45]
+
+                local Planes = Camera[50]
+
                 Pass:setViewCull(DoViewCull)
+                if DoViewCull then
+                  Camera:RecomputeFrustum()
+                end
 
                 local EnvComponent = CSEnv[EntId]
                 local Buff1, Buff2, Skybox
@@ -798,8 +826,10 @@ local function GetDrawFunc(IsSolid)
 
                     Pass:push("state")
 
-                    Pass:setShader(Shader)
-                    Pass:send("Transparent", IsTransparent)
+                    local RootShader = Shader.S
+                    local ShaderKind = IsTransparent and "T" or "S"
+                    local CurShader = IsTransparent and Shader.T or RootShader
+                    Pass:setShader(CurShader) -- we reset shader later but thats ok, this is because shaders transfer same bindings between them, so we dont need to rebing Light_LightCount or etc
 
                     if Manifest.SendDirectLightingData then
                         Pass:send("Light_LightCount", Lighting.LightCount)
@@ -818,10 +848,10 @@ local function GetDrawFunc(IsSolid)
                     local CanBeInstanced = Manifest.CanBeInstanced
 
                     if Manifest.Setter then
-                        Manifest.Setter(Pass, Shader, IsSolid, Camera, CamTransform)
+                        Manifest.Setter(Pass, CurShader, IsSolid, Camera, CamTransform)
                     end
 
-                    local Geom = Stack[Shader]
+                    local Geom = Stack[RootShader]
                     if Geom then
                         for Material, GeometryList in pairs(Geom) do
                             Pass:setMaterial(Material or nil)
@@ -830,34 +860,44 @@ local function GetDrawFunc(IsSolid)
                                 Pass:push("state")
 
                                 local ShouldContinue = GeometryTable.State == GTS_READY
-                                    or DrawTableFix(GeometryTable, GeometryList, DrawHash, Shader)
+                                    or DrawTableFix(GeometryTable, GeometryList, DrawHash, RootShader)
 
                                 if ShouldContinue then
                                     local Functions = FunctionRegistry[GeometryTable.Type]
                                     if CanBeInstanced and GeometryTable.IsInstanced and Functions.Bulk then
-
-                                        if DoViewCull then
+                                        if DoViewCull then -- instanced geometry needs GPU side view cull
                                           ViewcullPass:send("INSTANCE_Transform", GeometryTable.GPU_Transform)
-                                          ViewcullPass:send("INSTANCE_Scale", GeometryTable.GPU_Scale)
 
-                                          GeometryTable.GPU_Indirect:clear()
+                                          local BBDat = CachedBoundingBoxes[DrawHash]
+                                          ViewcullPass:send("BoundingBox", BBDat.BoundingBox)
 
+                                          Indirect_Reset.indexCount = BBDat.ObjIdxCount
+                                          GeometryTable.GPU_Indirect:setData(Indirect_Reset)
+                                          GeometryTable.GPU_IdxList:clear()
+
+                                          _G.LastBuffer = GeometryTable.GPU_Indirect -- DEBUG CODE
+
+                                          ViewcullPass:send("IndexList", GeometryTable.GPU_IdxList)
                                           ViewcullPass:send("IndirectDraw",GeometryTable.GPU_Indirect)
+                                          ViewcullPass:send("Planes", Planes)
                                           local Top = GeometryTable.Top
                                           ViewcullPass:send("objectCount",Top)
                                           local Groups = math.ceil((Top + 63) / 64)
                                           ViewcullPass:compute(Groups,1,1)
-                                        end
 
-                                        Pass:send("IsInstanced", true)
+                                          Pass:setShader(Shader[ShaderKind.."IL"]) -- instanced, with list
+                                          Pass:send("LookupIdx", GeometryTable.GPU_IdxList)
+                                        else
+                                          Pass:setShader(Shader[ShaderKind.."I"]) -- instanced
+                                        end
 
                                         Pass:send("INSTANCE_Transform", GeometryTable.GPU_Transform)
                                         Pass:send("INSTANCE_Material", GeometryTable.GPU_Material)
                                         Pass:send("INSTANCE_Scale", GeometryTable.GPU_Scale)
 
-                                        Functions.Bulk(Pass, GeometryTable, DrawHash)
+                                        Functions.Bulk(Pass, GeometryTable, DrawHash, DoViewCull)
                                     else
-                                        Pass:send("IsInstanced", false)
+                                        Pass:setShader(CurShader) -- uninstanced, default
                                         Functions.Single(Pass, GeometryTable, DrawHash)
                                     end
                                 end

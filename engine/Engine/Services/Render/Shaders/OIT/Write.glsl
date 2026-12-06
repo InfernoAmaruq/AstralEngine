@@ -1,5 +1,9 @@
+#ifndef FLAG_LOCATION
+#define FLAG_LOCATION 101
+#endif
+
 layout(location = 1) out vec4 RevealTexture;
-uniform bool Transparent;
+layout(constant_id = FLAG_LOCATION) const bool PASS_TRANSPARENT = false;
 
 #ifdef GL_FRAGMENT_SHADER
 float DoTransparent(float a){
@@ -14,17 +18,17 @@ float DoTransparent(float a){
 
 vec4 DoOIT(vec4 CurrentColor){
     float a = CurrentColor.a;
-        if (a < 0.02) discard;
+    if (a < 0.02) discard;
 
-        if (Transparent){
-            if (a > 0.99) discard;
-            return vec4(CurrentColor.rgb * DoTransparent(a), 1);
-        }
-        else
-        {
-            if (a < 0.99) discard;
-            return vec4(CurrentColor.rgb,1);
-        }
+    if (PASS_TRANSPARENT){
+        if (a > 0.99) discard;
+        return vec4(CurrentColor.rgb * DoTransparent(a), 1);
+    }
+    else
+    {
+        if (a < 0.99) discard;
+        return vec4(CurrentColor.rgb,1);
+    }
 }
 #else
 vec4 DoOIT(vec4 Pos){

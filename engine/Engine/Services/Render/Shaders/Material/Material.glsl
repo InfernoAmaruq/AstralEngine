@@ -8,21 +8,21 @@ uniform vec3 Material_ObjectScale;
 
 #ifdef INSTANCING_ACTIVE
 
-readonly buffer INSTANCE_Material {
+layout(set = 2) readonly buffer INSTANCE_Material {
     mat4 Material_MatrixInstanced[];
 };
 
-readonly buffer INSTANCE_Scale {
+layout(set = 2) readonly buffer INSTANCE_Scale {
     vec3 Material_ObjectScaleInstanced[];
 };
 
-#define Material_UV (IsInstanced ? Material_MatrixInstanced[InstIndex][0] : Material_Matrix[0])
-#define Material_Color (IsInstanced ? Material_MatrixInstanced[InstIndex][1] : Material_Matrix[1])
-#define Material_FitMode int(IsInstanced ? Material_MatrixInstanced[InstIndex][2].x : Material_Matrix[2].x)
-#define Material_UsePixelSampler int(IsInstanced ? Material_MatrixInstanced[InstIndex][2].y : Material_Matrix[2].y) == 1
-#define Material_Scale (IsInstanced ? Material_ObjectScaleInstanced[InstIndex] : Material_ObjectScale)
-#define Material_ShadowAlpha (IsInstanced ? Material_MatrixInstanced[InstIndex][2].z : Material_Matrix[2].z)
-#define Material_Emissive (IsInstanced ? Material_MatrixInstanced[InstIndex][3] : Material_Matrix[3])
+#define Material_UV (PIPELINE_INSTANCED ? (GET_INSTANCED_VALUE(Material_MatrixInstanced)) : Material_Matrix)[0]
+#define Material_Color (PIPELINE_INSTANCED ? (GET_INSTANCED_VALUE(Material_MatrixInstanced)) : Material_Matrix)[1]
+#define Material_Emissive (PIPELINE_INSTANCED ? (GET_INSTANCED_VALUE(Material_MatrixInstanced)) : Material_Matrix)[3]
+#define Material_FitMode int((PIPELINE_INSTANCED ? GET_INSTANCED_VALUE(Material_MatrixInstanced) : Material_Matrix)[2].x)
+#define Material_UsePixelSampler (PIPELINE_INSTANCED ? (GET_INSTANCED_VALUE(Material_MatrixInstanced)) : Material_Matrix)[2].y == 1
+#define Material_Shadowmap int(PIPELINE_INSTANCED ? GET_INSTANCED_VALUE(Material_MatrixInstanced) : Material_Matrix)[2].z)
+#define Material_Scale (PIPELINE_INSTANCED ? GET_INSTANCED_VALUE(Material_ObjectScaleInstanced) : Material_ObjectScale)
 
 #else
 
@@ -31,7 +31,7 @@ readonly buffer INSTANCE_Scale {
 #define Material_FitMode int(Material_Matrix[2].x)
 #define Material_UsePixelSampler int(Material_Matrix[2].y) == 1
 #define Material_Scale Material_ObjectScale
-#define Material_ShadowAlpha Material_Matrix[2].z
+#define Material_Shadowmap int(Material_Matrix[2].z)
 #define Material_Emissive Material_Matrix[3]
 
 #endif

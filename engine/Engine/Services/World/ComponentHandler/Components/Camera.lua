@@ -77,7 +77,8 @@ local Indexes = {
 
     Active = 48,
 
-    ClearColor = 49
+    ClearColor = 49,
+    FrustumPlanesBuffer = 50
 }
 
 local abs = math.abs
@@ -165,7 +166,7 @@ local function RawWorldToView(self, Pos)
     end
 end
 
-local function RebuildTextures(self, w, h, d)
+local function RebuildTextures(self, w, h)
     local IsAsync = Scheduler.CanAsync()
     if IsAsync then
         Scheduler.PushSyncBlock()
@@ -214,6 +215,8 @@ local function RebuildTextures(self, w, h, d)
     end
 end
 
+local FrustumFormat = "vec4"
+local RecomputeTable = { Vec4(), Vec4(), Vec4(), Vec4(), Vec4(), Vec4() }
 local Methods = {
     Resize = function(self, w, h)
         if self[47] then
@@ -234,6 +237,25 @@ local Methods = {
     end,
     WorldToViewPoint = function(self, Pos)
         return RawWorldToView(self, Pos)
+    end,
+    RecomputeFrustum = function(self)
+        local Transform = Component.Components.Transform.Storage[self.__EntityPtr]
+
+        local C = self[37] * Transform.TransformMatrix:invert()
+
+        local r1 = vec4(C[1], C[5], C[9],  C[13])
+        local r2 = vec4(C[2], C[6], C[10], C[14])
+        local r3 = vec4(C[3], C[7], C[11], C[15])
+        local r4 = vec4(C[4], C[8], C[12], C[16])
+
+        RecomputeTable[1]:set(r4 + r1)
+        RecomputeTable[2]:set(r4 - r1)
+        RecomputeTable[3]:set(r4 + r2)
+        RecomputeTable[4]:set(r4 - r2)
+        RecomputeTable[5]:set(r3)
+        RecomputeTable[6]:set(r4 - r3)
+
+        self[50]:setData(RecomputeTable,1,1,6)
     end,
     WorldToScreenPoint = function(self, Pos)
         local V = RawWorldToView(self, Pos)
@@ -430,6 +452,10 @@ Camera.New = function(Input, Entity, Sink)
     local R,G,B,A = (Input.ClearColor or vec4(255)):div(255):unpack()
     Temp.ClearColor = Vec4(R,G,B,A)
     OIT_SolidPass:setClear({{Temp.ClearColor:unpack()},{0,0,0,0}})
+
+    -- // SET FRUSTUM
+
+    Temp.FrustumPlanesBuffer = lovr.graphics.newBuffer(FrustumFormat, 6)
 
     -- // SET REBUILDS
 

@@ -48,13 +48,13 @@ local Methods = {
         end
         return false
     end,
-    ShaderLock = function(State)
+    ShaderLock = function(self, State)
         self[FIELDS.__ShaderLock] = State
     end,
-    SetBoundingBox = function(self, ...)
+    SetViewcullData = function(self, Dat)
         local DrawTable = Renderer.DrawTable
 
-        DrawTable.SetBoundingBox(self[3], self[4], self[6],...)
+        DrawTable.SetViewcullData(self[4], Dat)
     end,
     Update = function(self, Material, Solid, GeometryHash, DrawType, Shader)
         local bit = bit

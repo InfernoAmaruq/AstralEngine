@@ -9,8 +9,9 @@ vec4 lovrmain(){
     
     CurrentColor = DoOIT(CurrentColor);
 
-    if (!Transparent) // otherwise write to normal buffer
+    if (PASS_TRANSPARENT) {
         NormalTexture = vec4((s.normal + 1)/2,1);
+    }
 
     return CurrentColor;
 }
@@ -18,10 +19,11 @@ vec4 lovrmain(){
 vec4 lovrmain(){
     vec4 p;
 
-    if (IsInstanced)
+    if (PIPELINE_INSTANCED) {
         p = GetInstancedTransform();
-    else
+    } else {
         p = DefaultPosition;
+    }
 
     Material_GetUV(UV);
 

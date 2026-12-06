@@ -505,6 +505,7 @@ bool lovrMeshSetIndexBuffer(Mesh* mesh, Buffer* buffer);
 void* lovrMeshGetVertices(Mesh* mesh, uint32_t index, uint32_t count);
 void* lovrMeshSetVertices(Mesh* mesh, uint32_t index, uint32_t count);
 bool lovrMeshGetIndices(Mesh* mesh, void** indices, uint32_t* count, DataType* type);
+uint32_t lovrMeshGetIndexCount(Mesh* mesh);
 void* lovrMeshSetIndices(Mesh* mesh, uint32_t count, DataType type);
 bool lovrMeshGetTriangles(Mesh* mesh, float** vertices, uint32_t** indices, uint32_t* vertexCount, uint32_t* indexCount);
 bool lovrMeshGetBoundingBox(Mesh* mesh, float box[6]);

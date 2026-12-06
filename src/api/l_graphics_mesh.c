@@ -154,6 +154,12 @@ static int l_lovrMeshGetIndices(lua_State* L) {
   return 1;
 }
 
+static int l_lovrMeshGetIndexCount(lua_State* L) {
+  Mesh* mesh = luax_checktype(L, 1, Mesh);
+  lua_pushinteger(L,lovrMeshGetIndexCount(mesh));
+  return 1;
+}
+
 static int l_lovrMeshSetIndices(lua_State* L) {
   Mesh* mesh = luax_checktype(L, 1, Mesh);
   const DataField* format = lovrMeshGetVertexFormat(mesh);
@@ -346,6 +352,7 @@ const luaL_Reg lovrMesh[] = {
   { "setVertices", l_lovrMeshSetVertices },
   { "getIndices", l_lovrMeshGetIndices },
   { "setIndices", l_lovrMeshSetIndices },
+  { "getIndexCount", l_lovrMeshGetIndexCount },
   { "getBoundingBox", l_lovrMeshGetBoundingBox },
   { "setBoundingBox", l_lovrMeshSetBoundingBox },
   { "computeBoundingBox", l_lovrMeshComputeBoundingBox },

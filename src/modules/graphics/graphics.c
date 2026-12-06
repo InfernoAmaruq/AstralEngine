@@ -28,7 +28,6 @@
 #include "resource_limits_c.h"
 #endif
 
-#define MAX_PIPELINES 8192
 #define MAX_TALLIES 255
 #define MATERIAL_BLOCK_SIZE 256
 #define TRANSFORM_STACK_SIZE 16
@@ -154,6 +153,7 @@ struct Shader {
   gpu_shader* gpu;
   gpu_pipeline* computePipeline;
   ShaderInfo info;
+  map_t pipelines;
   Layout* layout;
   uint32_t workgroupSize[3];
   bool hasCustomAttributes;
@@ -177,6 +177,11 @@ struct Shader {
   gpu_shader_flag* flags;
   uint32_t* flagLookup;
   char* names;
+};
+
+enum {
+  MATERIAL_ALPHA_CUTOFF = (1 << 0),
+  MATERIAL_NORMAL_MAP = (1 << 1)
 };
 
 typedef struct {
@@ -214,7 +219,8 @@ static_assert(offsetof(MaterialData, alphaCutoff) == offsetof(ModelMaterial, alp
 
 struct Material {
   atomic_uint ref;
-  uint32_t index;
+  uint16_t index;
+  uint16_t flags;
   MaterialBlock* block;
   uint32_t bufferTick;
   uint32_t bundleTick;
@@ -563,6 +569,16 @@ typedef struct {
   Buffer* buffer;
 } Tally;
 
+typedef struct PipelineJob {
+  struct PipelineJob* next;
+  Shader* shader;
+  uint64_t hash;
+  gpu_program_info program;
+  gpu_pipeline_info* info;
+  uint64_t pipeline;
+  char* error;
+} PipelineJob;
+
 struct Pass {
   atomic_uint ref;
   uint32_t flags;
@@ -570,6 +586,7 @@ struct Pass {
   BufferAllocator buffers;
   CachedShape geocache[16];
   AccessBlock* access[2];
+  PipelineJob* pipelineJobs;
   gpu_canvas target;
   Canvas canvas;
   bool tempColor[4];
@@ -600,14 +617,6 @@ struct Pass {
   char* label;
 };
 
-typedef struct PipelineJob {
-  struct PipelineJob* next;
-  uint64_t hash;
-  gpu_pipeline_info* info;
-  gpu_pipeline* pipeline;
-  char* error;
-} PipelineJob;
-
 static thread_local struct {
   Allocator stack;
 } thread;
@@ -625,8 +634,9 @@ static struct {
   gpu_device_info device;
   gpu_features features;
   gpu_limits limits;
-  atomic_uint bufferMemory;
-  atomic_uint textureMemory;
+  atomic_ullong bufferMemory;
+  atomic_ullong textureMemory;
+  atomic_uint pipelineCount;
   mtx_t lock;
   gpu_stream* stream;
   gpu_barrier barrier;
@@ -652,10 +662,6 @@ static struct {
   Readback* timingReadback;
   MaterialBlock* materials;
   BufferAllocator bufferAllocators[4];
-  _Atomic(PipelineJob*) newPipelines;
-  map_t pipelineLookup;
-  gpu_pipeline* pipelines;
-  atomic_uint pipelineCount;
   atomic_uint glyphJobs;
   atomic_uint textureUploads;
   _Atomic(char*) textureUploadError;
@@ -671,7 +677,6 @@ static void initAllocator(Allocator* allocator);
 static void* allocate(Allocator* allocator, size_t size);
 static size_t stackPush(Allocator* allocator);
 static void stackPop(Allocator* allocator, size_t stack);
-static gpu_pipeline* getPipeline(uint32_t index);
 static BufferView allocateBuffer(BufferAllocator* allocator, gpu_buffer_type type, uint32_t size, size_t align);
 static BufferView getBuffer(gpu_buffer_type type, uint32_t size, size_t align);
 static void recycleBlocks(BufferAllocator* allocator, BufferBlock* blocks);
@@ -772,13 +777,13 @@ bool lovrGraphicsInit(GraphicsConfig* config) {
     return false;
   }
 
+  // Pipelines have to fit in u64 since they are stored directly in map_t entries
+  if (gpu_sizeof_pipeline() != sizeof(uint64_t)) lovrUnreachable();
+
   state.config = *config;
   state.timingEnabled = config->debug;
 
   lovrAssertGoto(fail, !mtx_init(&state.lock, mtx_plain), "Failed to create mutex");
-
-  state.pipelines = lovrMalloc(MAX_PIPELINES * gpu_sizeof_pipeline());
-  map_init(&state.pipelineLookup, 64);
 
   gpu_slot builtinSlots[] = {
     { .number = 0, .type = GPU_SLOT_UNIFORM_BUFFER, .stages = GPU_STAGE_GRAPHICS }, // Globals
@@ -1011,11 +1016,6 @@ void lovrGraphicsDestroy(void) {
     lovrFree(block);
     block = next;
   }
-  for (uint32_t i = 0; i < state.pipelineCount; i++) {
-    gpu_pipeline_destroy(getPipeline(i));
-  }
-  lovrFree(state.pipelines);
-  map_free(&state.pipelineLookup);
   for (size_t i = 0; i < COUNTOF(state.bufferAllocators); i++) {
     destroyBuffers(&state.bufferAllocators[i]);
   }
@@ -1131,8 +1131,9 @@ void lovrGraphicsGetStats(GraphicsStats* stats) {
     stats->memoryUsage = ~0ull;
   }
 
-  stats->bufferMemory = state.bufferMemory;
-  stats->textureMemory = state.textureMemory;
+  stats->bufferMemory = atomic_load(&state.bufferMemory);
+  stats->textureMemory = atomic_load(&state.textureMemory);
+  stats->pipelines = atomic_load(&state.pipelineCount);
 }
 
 uint32_t lovrGraphicsGetFormatSupport(uint32_t format, uint32_t features) {
@@ -1258,35 +1259,26 @@ static bool recordComputePass(Pass* pass, gpu_stream* stream, gpu_timestamp_writ
 
 static void compilePipeline(void* arg) {
   PipelineJob* job = arg;
-  if (!gpu_pipeline_init_graphics(job->pipeline, job->info, NULL)) {
+  if (!gpu_pipeline_init_graphics((gpu_pipeline*) &job->pipeline, &job->program, job->info, NULL)) {
     const char* error = gpu_get_error();
     job->error = lovrStrdup(error);
   }
 }
 
-static bool waitForPipelines(PipelineJob* jobs, atomic_uint* counter) {
+static bool waitForPipelines(Pass* pass, atomic_uint* counter) {
   while (atomic_load(counter) > 0) {
     job_spin();
   }
 
   bool success = true;
 
-  while (jobs) {
-    PipelineJob* job = jobs;
-    jobs = job->next;
-
-    if (job->error) {
-      if (success) {
-        lovrSetError("Failed to compile GPU pipeline: %s", job->error);
-        success = false;
-      }
-      lovrFree(job->error);
+  for (PipelineJob* job = pass->pipelineJobs; job; job = job->next) {
+    if (!job->error) continue;
+    if (success) {
+      lovrSetError("Failed to compile GPU pipeline: %s", job->error);
+      success = false;
     }
-
-    job->next = state.newPipelines;
-    while (!atomic_compare_exchange_strong(&state.newPipelines, &job->next, job)) {
-      continue;
-    }
+    lovrFree(job->error);
   }
 
   return success;
@@ -1304,82 +1296,70 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
   Draw* draw = pass->draws;
   Draw* previous = NULL;
 
-  // List of pipeline jobs offloaded to worker threads (must wait for them before doing draws)
-  PipelineJob* pipelineJobs = NULL;
+  // How many pipeline jobs we need to wait for before doing draws
   atomic_uint pipelineCounter = 0;
 
   for (uint32_t i = 0; i < pass->drawCount; i++, previous = draw, draw++) {
     // If the draw uses the same pipeline as the previous draw, use that
-    if (previous && draw->pipelineInfo == previous->pipelineInfo) {
+    if (previous && draw->shader == previous->shader && draw->pipelineInfo == previous->pipelineInfo && draw->material->flags == previous->material->flags) {
       draw->pipeline = previous->pipeline;
       continue;
     }
 
-    // Otherwise, look up the pipeline in the global lookup table
-    uint64_t hash = hash64(draw->pipelineInfo, sizeof(gpu_pipeline_info));
-    uint64_t value = map_get(&state.pipelineLookup, hash);
+    // Otherwise, look up the pipeline in the shader's lookup table
+    uint64_t hash = hash64(draw->pipelineInfo, sizeof(gpu_pipeline_info)) ^ draw->material->flags;
+    uint64_t* value = map_getp(&draw->shader->pipelines, hash);
 
-    if (value != MAP_NIL) {
-      draw->pipeline = (gpu_pipeline*) (uintptr_t) value;
+    if (value) {
+      draw->pipeline = (gpu_pipeline*) value;
       continue;
     }
 
-    // If it's not in the global lookup, search through the linked list of new pipelines
-    PipelineJob* node = state.newPipelines;
-    bool found = false;
-
-    while (node) {
-      if (node->hash == hash) {
-        draw->pipeline = node->pipeline;
-        found = true;
-        break;
-      } else {
-        node = node->next;
-      }
+    // If it's not in the lookup, search through the linked list of new pipelines
+    PipelineJob* job = pass->pipelineJobs;
+    while (job && (job->shader != draw->shader || job->hash != hash)) {
+      job = job->next;
     }
 
-    if (found) {
-      continue;
-    }
+    if (!job) {
+      // If we couldn't find a pipeline to use, compile a new one
+      job = allocate(&pass->allocator, sizeof(PipelineJob));
+      job->shader = draw->shader;
+      job->hash = hash;
+      job->info = draw->pipelineInfo;
+      job->error = NULL;
 
-    // If we couldn't find a pipeline to use, compile a new one
-    uint32_t index = atomic_fetch_add(&state.pipelineCount, 1);
-    lovrAssertGoto(fail, index < MAX_PIPELINES, "Too many pipelines!");
+      gpu_shader_flag materialFlags[] = {
+        { .id = 1006, .value.b32 = draw->material->flags & MATERIAL_ALPHA_CUTOFF },
+        { .id = 1008, .value.b32 = draw->material->flags & MATERIAL_NORMAL_MAP }
+      };
 
-    PipelineJob* job = allocate(&thread.stack, sizeof(PipelineJob));
-    job->next = NULL;
-    job->hash = hash;
-    job->info = draw->pipelineInfo;
-    job->pipeline = getPipeline(index);
-    job->error = NULL;
-
-    bool slow;
-    lovrAssertGoto(fail, gpu_pipeline_init_graphics(job->pipeline, job->info, &slow), "Failed to create GPU pipeline: %s", gpu_get_error());
+      job->program.shader = draw->shader->gpu;
+      job->program.flagCount = draw->shader->overrideCount + COUNTOF(materialFlags);
+      job->program.flags = allocate(&thread.stack, job->program.flagCount * sizeof(gpu_shader_flag));
+      memcpy(job->program.flags, draw->shader->flags, draw->shader->overrideCount * sizeof(gpu_shader_flag));
+      memcpy(job->program.flags + draw->shader->overrideCount, materialFlags, COUNTOF(materialFlags) * sizeof(gpu_shader_flag));
 
 #ifdef LOVR_DISABLE_THREAD
-    if (slow) {
       compilePipeline(job);
-      slow = false;
-    }
-#endif
+#else
+      bool slow;
+      if (!gpu_pipeline_init_graphics((gpu_pipeline*) &job->pipeline, &job->program, job->info, &slow)) {
+        lovrSetError("Failed to create GPU pipeline: %s", gpu_get_error());
+        goto fail;
+      }
 
-    if (slow) {
       // The pipeline is going to be slow to compile, try to offload it to a worker thread
-      if (job_start(compilePipeline, job, &pipelineCounter)) {
-        job->next = pipelineJobs;
-        pipelineJobs = job;
-      } else {
+      if (slow && !job_start(compilePipeline, job, &pipelineCounter)) {
         compilePipeline(job);
       }
-    } else {
-      // Chain the new pipeline on to the list of new pipelines
-      job->next = state.newPipelines;
-      while (!atomic_compare_exchange_strong(&state.newPipelines, &job->next, job)) {
-        continue;
-      }
+#endif
+
+      job->next = pass->pipelineJobs;
+      pass->pipelineJobs = job;
     }
 
-    draw->pipeline = job->pipeline;
+    draw->pipeline = (gpu_pipeline*) &job->pipeline;
   }
 
   // Render area
@@ -1504,7 +1484,7 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
   if (activeDrawCount == 0) {
     gpu_render_begin(stream, &pass->target, timestamps);
     gpu_render_end(stream, &pass->target, timestamps, NULL, 0);
-    return waitForPipelines(pipelineJobs, &pipelineCounter);
+    return waitForPipelines(pass, &pipelineCounter);
   }
 
   // Builtins
@@ -1627,11 +1607,9 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
   gpu_render_begin(stream, &pass->target, timestamps);
   gpu_bind_vertex_buffers(stream, &state.defaultBuffer->gpu, NULL, 1, 1);
 
-  if (!waitForPipelines(pipelineJobs, &pipelineCounter)) {
+  if (!waitForPipelines(pass, &pipelineCounter)) {
     return false;
   }
-
-  pipelineJobs = NULL;
 
   for (uint32_t i = 0; i < activeDrawCount; i++) {
     Draw* draw = &pass->draws[activeDraws[i]];
@@ -1823,7 +1801,7 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
 
   return true;
 fail:
-  waitForPipelines(pipelineJobs, &pipelineCounter);
+  waitForPipelines(pass, &pipelineCounter);
   return false;
 }
 
@@ -1872,6 +1850,21 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
   mtx_lock(&state.lock);
 
   size_t stack = stackPush(&thread.stack);
+
+  // Wait for any texture/font uploads that are still pending
+  while (atomic_load(&state.textureUploads) > 0 || atomic_load(&state.glyphJobs) > 0) {
+    mtx_unlock(&state.lock);
+    job_spin();
+    mtx_lock(&state.lock);
+  }
+
+  char* error = atomic_exchange(&state.textureUploadError, NULL);
+
+  if (error) {
+    lovrSetError("Error uploading to texture: %s", error);
+    lovrFree(error);
+    goto fail;
+  }
 
   bool xrCanvas = false;
   uint32_t streamCount = 0;
@@ -2015,9 +2008,22 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
 
     gpu_sync(stream, &computeBarriers[i], 1);
 
-    if (!recordRenderPass(pass, stream, &renderTimestamps)) {
-      goto fail;
+    bool success = recordRenderPass(pass, stream, &renderTimestamps);
+
+    // Merge any new pipelines into the pipeline lookup
+    for (PipelineJob* job = pass->pipelineJobs; job; job = job->next) {
+      if (job->error) continue;
+      if (map_getp(&job->shader->pipelines, job->hash)) {
+        gpu_pipeline_destroy((gpu_pipeline*) &job->pipeline);
+      } else {
+        map_set(&job->shader->pipelines, job->hash, job->pipeline);
+        atomic_fetch_add(&state.pipelineCount, 1);
+      }
     }
+
+    pass->pipelineJobs = NULL;
+
+    if (!success) goto fail;
 
     gpu_sync(stream, &renderBarriers[i], 1);
 
@@ -2108,15 +2114,6 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
         block->tick = state.tick;
       }
     }
-
-    // Merge any new pipelines into the global pipeline lookup
-    for (PipelineJob* job = state.newPipelines; job; job = job->next) {
-      if (map_get(&state.pipelineLookup, job->hash) == MAP_NIL) {
-        map_set(&state.pipelineLookup, job->hash, (uint64_t) (uintptr_t) job->pipeline);
-      }
-    }
-
-    state.newPipelines = NULL;
   }
 
   // All of the buffers after the front of the 'current' list are the buffers that filled up while
@@ -2138,22 +2135,6 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
     }
   }
 
-  while (atomic_load(&state.textureUploads) > 0) {
-    job_spin();
-  }
-
-  char* error = atomic_exchange(&state.textureUploadError, NULL);
-
-  if (error) {
-    lovrSetError("Error uploading to texture: %s", error);
-    lovrFree(error);
-    goto fail;
-  }
-
-  while (atomic_load(&state.glyphJobs) > 0) {
-    job_spin();
-  }
-
   lovrAssertGoto(fail, gpu_submit(streams, streamCount, state.tick++), "Failed to submit GPU command buffers: %s", gpu_get_error());
 
   state.stream = gpu_stream_begin("Internal");
@@ -2166,7 +2147,6 @@ bool lovrGraphicsSubmit(Pass** passes, uint32_t count) {
   return true;
 fail:
   stackPop(&thread.stack, stack);
-  state.newPipelines = NULL;
   mtx_unlock(&state.lock);
   return false;
 }
@@ -3449,7 +3429,7 @@ bool lovrGraphicsCompileShader(ShaderSource* stages, ShaderSource* outputs, uint
     return true;
   }
 
-  if (!glslang_program_link(program, 0)) {
+  if (!glslang_program_link(program, GLSLANG_MSG_VALIDATE_CROSS_STAGE_IO_BIT)) {
     lovrSetError("Could not link shader:\n%s", glslang_program_get_info_log(program));
     goto fail;
   }
@@ -3564,16 +3544,22 @@ static bool lovrShaderInit(Shader* shader) {
   }
 
   if (shader->info.type == SHADER_COMPUTE) {
-    gpu_compute_pipeline_info pipelineInfo = {
+    gpu_program_info program = {
       .shader = shader->gpu,
       .flags = shader->flags,
       .flagCount = shader->overrideCount
     };
 
-    uint32_t index = atomic_fetch_add(&state.pipelineCount, 1);
-    lovrAssert(index < MAX_PIPELINES, "Too many pipelines!");
-    shader->computePipeline = getPipeline(index);
-    lovrAssert(gpu_pipeline_init_compute(shader->computePipeline, &pipelineInfo), "Failed to create compute shader pipeline: %s", gpu_get_error());
+    shader->computePipeline = lovrMalloc(gpu_sizeof_pipeline());
+    if (!gpu_pipeline_init_compute(shader->computePipeline, &program, NULL)) {
+      lovrSetError("Failed to create compute shader pipeline: %s", gpu_get_error());
+      lovrFree(shader->computePipeline);
+      return false;
+    }
+
+    atomic_fetch_add(&state.pipelineCount, 1);
+  } else {
+    map_init(&shader->pipelines, 4);
   }
 
   return true;
@@ -3582,45 +3568,45 @@ static bool lovrShaderInit(Shader* shader) {
 ShaderSource lovrGraphicsGetDefaultShaderSource(DefaultShader type, ShaderStage stage) {
   const ShaderSource sources[][3] = {
     [SHADER_UNLIT] = {
-      [STAGE_VERTEX] = { STAGE_VERTEX, NULL, lovr_shader_unlit_vert, sizeof(lovr_shader_unlit_vert) },
-      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, NULL, lovr_shader_unlit_frag, sizeof(lovr_shader_unlit_frag) }
+      [STAGE_VERTEX] = { STAGE_VERTEX, lovr_shader_unlit_vert, sizeof(lovr_shader_unlit_vert) },
+      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, lovr_shader_unlit_frag, sizeof(lovr_shader_unlit_frag) }
     },
     [SHADER_NORMAL] = {
-      [STAGE_VERTEX] = { STAGE_VERTEX, NULL, lovr_shader_unlit_vert, sizeof(lovr_shader_unlit_vert) },
-      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, NULL, lovr_shader_normal_frag, sizeof(lovr_shader_normal_frag) }
+      [STAGE_VERTEX] = { STAGE_VERTEX, lovr_shader_unlit_vert, sizeof(lovr_shader_unlit_vert) },
+      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, lovr_shader_normal_frag, sizeof(lovr_shader_normal_frag) }
     },
     [SHADER_FONT] = {
-      [STAGE_VERTEX] = { STAGE_VERTEX, NULL, lovr_shader_unlit_vert, sizeof(lovr_shader_unlit_vert) },
-      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, NULL, lovr_shader_font_frag, sizeof(lovr_shader_font_frag) }
+      [STAGE_VERTEX] = { STAGE_VERTEX, lovr_shader_unlit_vert, sizeof(lovr_shader_unlit_vert) },
+      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, lovr_shader_font_frag, sizeof(lovr_shader_font_frag) }
     },
     [SHADER_CUBEMAP] = {
-      [STAGE_VERTEX] = { STAGE_VERTEX, NULL, lovr_shader_cubemap_vert, sizeof(lovr_shader_cubemap_vert) },
-      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, NULL, lovr_shader_cubemap_frag, sizeof(lovr_shader_cubemap_frag) }
+      [STAGE_VERTEX] = { STAGE_VERTEX, lovr_shader_cubemap_vert, sizeof(lovr_shader_cubemap_vert) },
+      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, lovr_shader_cubemap_frag, sizeof(lovr_shader_cubemap_frag) }
     },
     [SHADER_EQUIRECT] = {
-      [STAGE_VERTEX] = { STAGE_VERTEX, NULL, lovr_shader_cubemap_vert, sizeof(lovr_shader_cubemap_vert) },
-      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, NULL, lovr_shader_equirect_frag, sizeof(lovr_shader_equirect_frag) }
+      [STAGE_VERTEX] = { STAGE_VERTEX, lovr_shader_cubemap_vert, sizeof(lovr_shader_cubemap_vert) },
+      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, lovr_shader_equirect_frag, sizeof(lovr_shader_equirect_frag) }
     },
     [SHADER_FILL_2D] = {
-      [STAGE_VERTEX] = { STAGE_VERTEX, NULL, lovr_shader_fill_vert, sizeof(lovr_shader_fill_vert) },
-      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, NULL, lovr_shader_unlit_frag, sizeof(lovr_shader_unlit_frag) }
+      [STAGE_VERTEX] = { STAGE_VERTEX, lovr_shader_fill_vert, sizeof(lovr_shader_fill_vert) },
+      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, lovr_shader_unlit_frag, sizeof(lovr_shader_unlit_frag) }
     },
     [SHADER_FILL_ARRAY] = {
-      [STAGE_VERTEX] = { STAGE_VERTEX, NULL, lovr_shader_fill_vert, sizeof(lovr_shader_fill_vert) },
-      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, NULL, lovr_shader_fill_array_frag, sizeof(lovr_shader_fill_array_frag) }
+      [STAGE_VERTEX] = { STAGE_VERTEX, lovr_shader_fill_vert, sizeof(lovr_shader_fill_vert) },
+      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, lovr_shader_fill_array_frag, sizeof(lovr_shader_fill_array_frag) }
     },
     [SHADER_MASK] = {
-      [STAGE_VERTEX] = { STAGE_VERTEX, NULL, lovr_shader_mask_vert, sizeof(lovr_shader_mask_vert) },
-      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, NULL, lovr_shader_unlit_frag, sizeof(lovr_shader_unlit_frag) }
+      [STAGE_VERTEX] = { STAGE_VERTEX, lovr_shader_mask_vert, sizeof(lovr_shader_mask_vert) },
+      [STAGE_FRAGMENT] = { STAGE_FRAGMENT, lovr_shader_unlit_frag, sizeof(lovr_shader_unlit_frag) }
     },
     [SHADER_ANIMATOR] = {
-      [STAGE_COMPUTE] = { STAGE_COMPUTE, NULL, lovr_shader_animator_comp, sizeof(lovr_shader_animator_comp) }
+      [STAGE_COMPUTE] = { STAGE_COMPUTE, lovr_shader_animator_comp, sizeof(lovr_shader_animator_comp) }
     },
     [SHADER_BLENDER] = {
-      [STAGE_COMPUTE] = { STAGE_COMPUTE, NULL, lovr_shader_blender_comp, sizeof(lovr_shader_blender_comp) }
+      [STAGE_COMPUTE] = { STAGE_COMPUTE, lovr_shader_blender_comp, sizeof(lovr_shader_blender_comp) }
     },
     [SHADER_TALLY_MERGE] = {
-      [STAGE_COMPUTE] = { STAGE_COMPUTE, NULL, lovr_shader_tallymerge_comp, sizeof(lovr_shader_tallymerge_comp) }
+      [STAGE_COMPUTE] = { STAGE_COMPUTE, lovr_shader_tallymerge_comp, sizeof(lovr_shader_tallymerge_comp) }
     }
   };
 
@@ -3709,7 +3695,8 @@ Shader* lovrShaderCreate(const ShaderInfo* info) {
 
     spv[i].features = allocate(&thread.stack, spv[i].featureCount * sizeof(uint32_t));
     spv[i].specConstants = allocate(&thread.stack, spv[i].specConstantCount * sizeof(spv_spec_constant));
-    spv[i].attributes = allocate(&thread.stack, spv[i].attributeCount * sizeof(spv_attribute));
+    spv[i].inputs = allocate(&thread.stack, spv[i].inputCount * sizeof(spv_attribute));
+    spv[i].outputs = allocate(&thread.stack, spv[i].outputCount * sizeof(spv_attribute));
     spv[i].resources = allocate(&thread.stack, spv[i].resourceCount * sizeof(spv_resource));
     spv[i].fields = allocate(&thread.stack, spv[i].fieldCount * sizeof(spv_field));
     if (spv[i].fields) memset(spv[i].fields, 0, spv[i].fieldCount * sizeof(spv_field));
@@ -3750,13 +3737,26 @@ Shader* lovrShaderCreate(const ShaderInfo* info) {
   }
 
   // Vertex attributes
-  if (info->type == SHADER_GRAPHICS && spv[0].attributeCount > 0) {
-    shader->attributeCount = spv[0].attributeCount;
+  if (info->type == SHADER_GRAPHICS && spv[0].inputCount > 0) {
+    shader->attributeCount = spv[0].inputCount;
     shader->attributes = lovrMalloc(shader->attributeCount * sizeof(ShaderAttribute));
     for (uint32_t i = 0; i < shader->attributeCount; i++) {
-      shader->attributes[i].location = spv[0].attributes[i].location;
-      shader->attributes[i].hash = (uint32_t) hash64(spv[0].attributes[i].name, strlen(spv[0].attributes[i].name));
+      shader->attributes[i].location = *spv[0].inputs[i].location;
+      shader->attributes[i].hash = (uint32_t) hash64(spv[0].inputs[i].name, strlen(spv[0].inputs[i].name));
       shader->hasCustomAttributes |= shader->attributes[i].location < 10;
+    }
+  }
+
+  // Remap cross-stage variable locations
+  if (info->type == SHADER_GRAPHICS) {
+    for (uint32_t i = 0; i < spv[0].outputCount; i++) {
+      uint64_t hash = hash64(spv[0].outputs[i].name, strlen(spv[0].outputs[i].name));
+      for (uint32_t j = 0; j < spv[1].inputCount; j++) {
+        if (hash64(spv[1].inputs[j].name, strlen(spv[1].inputs[j].name)) == hash) {
+          *(uint32_t*) spv[1].inputs[j].location = *spv[0].outputs[i].location;
+          break;
+        }
+      }
     }
   }
 
@@ -4180,6 +4180,18 @@ void lovrShaderDestroy(void* ref) {
     lovrFree(shader->names);
     lovrFree((char*) shader->info.label);
   }
+  if (shader->computePipeline) {
+    gpu_pipeline_destroy(shader->computePipeline);
+    lovrFree(shader->computePipeline);
+    atomic_fetch_sub(&state.pipelineCount, 1);
+  }
+  for (uint32_t i = 0; i < shader->pipelines.size; i++) {
+    if (shader->pipelines.hashes[i] != MAP_NIL) {
+      gpu_pipeline_destroy((gpu_pipeline*) &shader->pipelines.values[i]);
+      atomic_fetch_sub(&state.pipelineCount, 1);
+    }
+  }
+  map_free(&shader->pipelines);
   lovrFree(shader->flags);
   lovrFree(shader->flagLookup);
   lovrFree(shader);
@@ -4311,7 +4323,7 @@ static bool lovrMaterialAllocate(Material* material) {
   }
 
   material->block = block;
-  material->index = block->head;
+  material->index = (uint16_t) block->head;
   material->bundle = (gpu_bundle*) ((char*) block->bundles + block->head * gpu_sizeof_bundle());
   material->bundleTick = state.tick;
 
@@ -4348,7 +4360,7 @@ static void lovrMaterialRecycle(Material* material) {
   else block->nodes[block->tail].next = material->index;
   block->tail = material->index;
   material->block = NULL;
-  material->index = ~0u;
+  material->index = 0xffff;
   material->bundle = NULL;
   mtx_unlock(&state.lock);
 }
@@ -4549,6 +4561,11 @@ float lovrMaterialGetAlphaCutoff(Material* material) {
 }
 
 bool lovrMaterialSetAlphaCutoff(Material* material, float alphaCutoff) {
+  if (alphaCutoff > 0.f) {
+    material->flags |= MATERIAL_ALPHA_CUTOFF;
+  } else {
+    material->flags &= ~MATERIAL_ALPHA_CUTOFF;
+  }
   material->data.alphaCutoff = alphaCutoff;
   return lovrMaterialUpload(material, offsetof(MaterialData, alphaCutoff), sizeof(material->data.alphaCutoff));
 }
@@ -4617,6 +4634,14 @@ bool lovrMaterialSetTexture(Material* material, MaterialTexture type, Texture* t
   }
 
   gpu_bundle_write(&material->bundle, &bundleInfo, 1);
+
+  if (type == TEXTURE_NORMAL) {
+    if (texture) {
+      material->flags |= MATERIAL_NORMAL_MAP;
+    } else {
+      material->flags &= ~MATERIAL_NORMAL_MAP;
+    }
+  }
 
   return true;
 }
@@ -5688,6 +5713,8 @@ Model* lovrModelCreate(const ModelInfo* info) {
       material->data.doubleSided = properties->doubleSided;
       lovrMaterialUpload(material, 0, sizeof(MaterialData));
 
+      material->flags |= properties->alphaCutoff > 0.f ? MATERIAL_ALPHA_CUTOFF : 0;
+
       uint32_t textures[] = {
         [TEXTURE_COLOR] = properties->texture,
         [TEXTURE_GLOW] = properties->glowTexture,
@@ -6268,7 +6295,7 @@ static bool lovrModelAnimateVertices(Model* model) {
   bool blend = !!model->blendShapeWeights;
   bool skin = meta->skinCount > 0;
 
-  if ((!blend && !skin) || (!model->transformsDirty && !model->blendShapesDirty) || model->lastVertexAnimation == state.tick || !model->vertexBuffer) {
+  if ((!blend && !skin) || (!model->transformsDirty && !model->blendShapesDirty) || model->lastVertexAnimation == state.tick || !model->vertexBuffer || !model->rawVertexBuffer) {
     return true;
   }
 
@@ -7851,9 +7878,6 @@ void lovrPassSetShader(Pass* pass, Shader* shader) {
       pass->pipeline->lastVertexBuffer = NULL;
     }
 
-    pass->pipeline->info.shader = shader->gpu;
-    pass->pipeline->info.flags = shader->flags;
-    pass->pipeline->info.flagCount = shader->overrideCount;
     lovrRetain(shader);
   }
 
@@ -8116,13 +8140,6 @@ static void lovrPassResolvePipeline(Pass* pass, DrawInfo* info, Draw* draw, Draw
 
   if (pipeline->info.drawMode != (gpu_draw_mode) info->mode) {
     pipeline->info.drawMode = (gpu_draw_mode) info->mode;
-    pipeline->dirty = true;
-  }
-
-  if (!pipeline->shader && pipeline->info.shader != shader->gpu) {
-    pipeline->info.shader = shader->gpu;
-    pipeline->info.flags = NULL;
-    pipeline->info.flagCount = 0;
     pipeline->dirty = true;
   }
 
@@ -9920,10 +9937,6 @@ static size_t stackPush(Allocator* allocator) {
 
 static void stackPop(Allocator* allocator, size_t stack) {
   allocator->cursor = stack;
-}
-
-static gpu_pipeline* getPipeline(uint32_t index) {
-  return (gpu_pipeline*) ((char*) state.pipelines + index * gpu_sizeof_pipeline());
 }
 
 static BufferView allocateBuffer(BufferAllocator* allocator, gpu_buffer_type type, uint32_t size, size_t align) {

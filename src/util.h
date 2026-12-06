@@ -20,7 +20,7 @@
 #define LOVR_NORETURN _Noreturn
 #endif
 #define LOVR_VERSION_MINOR 19
-#define LOVR_VERSION_PATCH 0
+#define LOVR_VERSION_PATCH 1
 #define LOVR_VERSION_ALIAS "Forbidden Jorts"
 
 #ifndef M_PI
@@ -134,6 +134,7 @@ typedef struct {
 void map_init(map_t* map, uint32_t n);
 void map_free(map_t* map);
 uint64_t map_get(map_t* map, uint64_t hash);
+void* map_getp(map_t* map, uint64_t hash);
 void map_set(map_t* map, uint64_t hash, uint64_t value);
 
 // UTF-8

@@ -28,9 +28,9 @@ jobs:
         with:
           name: lovr.exe
           path: |
-            build/Release/lovr.exe
-            build/Release/lovrc.bat
-            build/Release/*.dll
+            build/${{ env.CMAKE_BUILD_TYPE }}/lovr.exe
+            build/${{ env.CMAKE_BUILD_TYPE }}/lovrc.bat
+            build/${{ env.CMAKE_BUILD_TYPE }}/*.dll
 
   linux:
     name: Linux
@@ -57,7 +57,7 @@ jobs:
         run: >
           curl -sOL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.arch }}.AppImage &&
           chmod +x ./appimagetool-${{ matrix.arch }}.AppImage &&
-          ./appimagetool-${{ matrix.arch }}.AppImage build/bin &&
+          ./appimagetool-${{ matrix.arch }}.AppImage -n build/bin &&
           mv LÖVR-${{ matrix.arch }}.AppImage lovr-${{ matrix.arch }}.AppImage
       - name: Upload
         uses: actions/upload-artifact@v7

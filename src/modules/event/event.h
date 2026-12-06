@@ -42,7 +42,8 @@ typedef enum {
 } EventType;
 
 typedef struct {
-  int exitCode;
+  int status;
+  DisplayType display;
 } QuitEvent;
 
 typedef struct {

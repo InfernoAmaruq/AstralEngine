@@ -4,6 +4,7 @@
 #include "util.h"
 #include <limits.h>
 #include <threads.h>
+#include <limits.h>
 
 static thread_local struct sdefl sdefl;
 

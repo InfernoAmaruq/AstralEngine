@@ -875,8 +875,6 @@ local function GetDrawFunc(IsSolid)
                                           GeometryTable.GPU_Indirect:setData(Indirect_Reset)
                                           GeometryTable.GPU_IdxList:clear()
 
-                                          _G.LastBuffer = GeometryTable.GPU_Indirect -- DEBUG CODE
-
                                           ViewcullPass:send("IndexList", GeometryTable.GPU_IdxList)
                                           ViewcullPass:send("IndirectDraw",GeometryTable.GPU_Indirect)
                                           ViewcullPass:send("Planes", Planes)

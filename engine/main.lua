@@ -57,8 +57,6 @@ function lovr.load()
 
     -- LOAD COMPONENTS AND SCRIPT SYSTEM
 
-    SS = require("Engine/Services/ScriptSystem")
-
     local Comp = GetService"Component" --[[@as any]]
 
     Comp.LoadComponents()
@@ -155,8 +153,6 @@ function lovr.run()
     else
         AstralEngine.Log("File 'launch.lua' encountered an error!\n > "..tostring(Err),"FATAL")
     end
-
-    SS.Scene.LoadScene(AstralEngine.Config.Filesystem.EntryScene)
 
     -- RUNTIME DEFINITION
 

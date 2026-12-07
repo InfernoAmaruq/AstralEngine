@@ -2,7 +2,6 @@ local Renderer = select(1, ...)
 
 Renderer.Late[#Renderer.Late + 1] = function()
     local RS = GetService("RunService")
-    local Flag = RS.Flags.Contextless
 
     local CoreCamera = nil
 
@@ -17,7 +16,7 @@ Renderer.Late[#Renderer.Late + 1] = function()
     Renderer.SetPrimaryCamera = function(Camera)
         if Camera then
             if not CoreCamera and AstralEngine.Window then
-              RS.BindToStep("_REND_TO_PASS", Enum.StepPriority.RenderSubmit.Value, RenderFunc, Flag)
+              RS.BindToStep("_REND_TO_PASS", Enum.StepPriority.RenderSubmit.Value, RenderFunc)
             end
             CoreCamera = Camera
         else

@@ -41,7 +41,6 @@ local function ALLOC(Use)
         __gen = Gen,
         UniqueId = bit.band(bit.lshift(Gen, SHIFT), ID),
         IsNull = true,
-        __context = _G.CONTEXT and _G.CONTEXT.Gen or 0,
         Destroying = SignalLib.new(true),
         ComponentAdded = SignalLib.new(true),
         ComponentRemoving = SignalLib.new(true),
@@ -96,9 +95,6 @@ function Entity.New(Name, ...)
         Entity.TopPtr = NewEntity.Id
         -- similar thing on memory freeing to move down ptr
     end
-
-    local CTX = _G.CONTEXT and _G.CONTEXT.Gen
-    NewEntity.__context = CTX or NewEntity.__context
 
     NewEntity.IsNull = false
 

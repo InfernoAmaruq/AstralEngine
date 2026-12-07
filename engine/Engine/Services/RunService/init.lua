@@ -12,10 +12,6 @@ Data.UnbindFromStep = function(Name)
         return
     end
 
-    if _G.CONTEXT then
-        _G.CONTEXT:UnbindFromContext("RSBinds", Name)
-    end
-
     Data.__BoundToStep[Data.__UsedNames[Name]][Name] = nil
     Data.__UsedNames[Name] = nil
 end
@@ -45,9 +41,6 @@ Data.__TEMPBIND = function(n, Priority, F)
     assert(math.floor(Priority) == Priority, Priority .. " NOT AN INT")
     Data.__BoundToStep[Priority] = Data.__BoundToStep[Priority] or {}
     Data.__BoundToStep[Priority][n] = F
-    if _G.CONTEXT then
-        _G.CONTEXT:BindToContext("RSTemp", F, Priority)
-    end
 end
 
 Data.__UNBIND_TEMP = function(F, P)
@@ -58,16 +51,9 @@ Data.__UNBIND_TEMP = function(F, P)
     end
 end
 
-Data.Flags = {
-    Contextless = 1,
-}
-
-Data.BindToStep = function(Name, Priority, F, Flag)
-    Flag = Flag or 0
+Data.BindToStep = function(Name, Priority, F)
     Priority = type(Priority) == "number" and Priority or Priority.Value
     assert(math.floor(Priority) == Priority, Priority .. " NOT AN INT")
-
-    local Contextless = bit.band(Flag, Data.Flags.Contextless) ~= 0
 
     local IsUsed = Data.__UsedNames[Name]
     if IsUsed then
@@ -75,10 +61,6 @@ Data.BindToStep = function(Name, Priority, F, Flag)
     end
 
     Data.__BoundToStep[Priority] = Data.__BoundToStep[Priority] or {}
-
-    if _G.CONTEXT and not Contextless then
-        _G.CONTEXT:BindToContext("RSBinds", Name)
-    end
 
     local T = Data.__BoundToStep[Priority]
 

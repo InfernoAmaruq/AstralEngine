@@ -130,7 +130,6 @@ function Component.AddComponent(e, id, Input, ShouldSink)
     D = t.New(Input or {}, e, ShouldSink)
 
     local MT = getmetatable(D)
-    rawset(D, ".CONTEXT", _G.CONTEXTGEN or 0)
     if MT then
         MT.__type = "Component"
         MT.__tostring = ToString

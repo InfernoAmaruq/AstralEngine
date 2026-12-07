@@ -24,23 +24,6 @@ local StatusToEnum = {
     ready = StatusEnum.Ready,
 }
 
--- Thread additions
-local ThreadCtx = setmetatable({}, { __mode = "k" })
-local ThreadMT = {
-    __index = function(Co, K)
-        if K == "Context" then
-            return ThreadCtx[Co] or 0
-        end
-    end,
-    __newindex = function(Co, K, V)
-        if K == "Context" then
-            ThreadCtx[Co] = V
-        end
-    end,
-}
-
-debug.setmetatable(coroutine.running(), ThreadMT)
-
 -- Scheduler
 
 local Budget = 0.001

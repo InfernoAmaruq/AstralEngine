@@ -32,7 +32,6 @@ function Data.Bind(NAME, PRIORITY, FUNC, Conf, ...)
     end
 
     local ConfT = type(Conf)
-    local Contextless = (ConfT == "table" and Conf.Contextless) or false
     local IsConf = ConfT == "table"
 
     Data.__USEDNAMES[NAME] = PRIORITY
@@ -46,10 +45,6 @@ function Data.Bind(NAME, PRIORITY, FUNC, Conf, ...)
 
     Data.__BOUND[PRIORITY] = Data.__BOUND[PRIORITY] or {}
     Data.__BOUND[PRIORITY][NAME] = TABLE
-
-    if _G.CONTEXT and not Contextless then
-        _G.CONTEXT:BindToContext("CASBinds", NAME)
-    end
 
     SORT()
 end
@@ -70,10 +65,6 @@ function Data.Unbind(NAME)
     end
     Data.__BOUND[Data.__USEDNAMES[NAME]][NAME] = nil
     Data.__USEDNAMES[NAME] = nil
-
-    if _G.CONTEXT then
-        _G.CONTEXT:UnbindFromContext("CASBinds", NAME)
-    end
 
     SORT()
 end

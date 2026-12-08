@@ -342,8 +342,7 @@ function lovr.run()
     local SubmitHead = Head and Head.submit
 
     @ifdef<Extra.PinPass>{
-        local REG = debug.getregistry()
-        REG.__PINNED_PASS = WGetPass()
+        local _PassPin = WGetPass()
     }
 
     local PassTable = Renderer.PassStorage.PassTable

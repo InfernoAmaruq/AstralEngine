@@ -3,13 +3,6 @@
 return {
     Define = {
         -- table of compile-time defined values
-        Sched = {
-            -- BROKEN
-            "UseLua", -- "UseLua" | "UseAuto" | "UseNative"
-            -- UseNative - C code, UseLua - Lua code, UseAuto - based on size of list
-            -- For tiny games with very few routines, UseLua may be fastest. UseNative is fastest for large lists
-            -- UseAuto is fast but less predicable
-        },
         Audio = {
             "Active",
         },
@@ -27,9 +20,6 @@ return {
             -- lua gc is generally recommended. AstralGC is there for specific circumstances
             -- with AstralGC, lua gc is not disabled, you can call collectgarbage"restart" and collectgarbage"stop" if you're doing a lot of alloc-heavy work without yielding
             --]]
-        },
-        Asset = {
-            "StrictLoad", -- the asset manager will not load raw binary blobs or random types unless told to
         },
         Physics = {
             "BindMainWorld", -- should the central Runtime loop process physics? If disabled. Tick.PhysicsRate will be ignored
@@ -79,8 +69,8 @@ return {
             -- NOT renderer AA, just output
             Vsync = false,
             Fullscreen = false,
-            --Width = 1700,
-            -- Height = 900,
+            Width = 1700,
+            Height = 900,
             Resizable = false,
             Name = "Astral Engine Demo 0.0.1",
         },

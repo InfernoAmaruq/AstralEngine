@@ -157,7 +157,7 @@ static int l_lovrDataNewBlob(lua_State* L) {
 
     luax_check(L, size + offset <= blob->size, "Blob size + offset cannot be greater than size");
 
-    memcpy(data, blob->data + offset, size);
+    memcpy(data, ((char*)blob->data) + offset, size);
   }
   const char* name = luaL_optstring(L, 2, "");
   Blob* blob = lovrBlobCreate(data, size, name);

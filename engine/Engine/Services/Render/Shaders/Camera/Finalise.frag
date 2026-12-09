@@ -1,4 +1,3 @@
-#ifdef GL_FRAGMENT_SHADER
 uniform sampler2D ColorTex;
 uniform sampler2D AO;
 uniform sampler2D Bloom;
@@ -51,6 +50,3 @@ vec4 lovrmain(){
 
     return vec4(result,1);
 }
-#else
-vec4 lovrmain() { return DefaultPosition; }
-#endif

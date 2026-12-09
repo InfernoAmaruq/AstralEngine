@@ -28,7 +28,7 @@ local OITExtractShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill
 
 local BlurShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/BlurPass.glsl")
 
-local FinalShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/Finalise.glsl")
+local FinalShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/Finalise.frag")
 
 local MainShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "Camera/Camera.glsl")
 

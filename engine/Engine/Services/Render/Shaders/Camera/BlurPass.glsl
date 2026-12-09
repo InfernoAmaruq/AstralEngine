@@ -10,7 +10,7 @@ uniform sampler2D Bloom_Tex;
 uniform sampler2D Color_Tex;
 uniform bool Horizontal;
 
-#define AO_BLUR_RADIUS 4
+#define AO_BLUR_RADIUS 8
 
 float gaussianWeight(int ld, float SIGMA){
     float sigma2 = SIGMA * SIGMA;

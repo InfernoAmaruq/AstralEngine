@@ -9,7 +9,7 @@ vec4 lovrmain(){
     
     CurrentColor = DoOIT(CurrentColor);
 
-    if (PASS_TRANSPARENT) {
+    if (!PASS_TRANSPARENT) {
         NormalTexture = vec4((s.normal + 1)/2,1);
     }
 
@@ -27,6 +27,6 @@ vec4 lovrmain(){
 
     Material_GetUV(UV);
 
-    return DoOIT(p);
+    return p;
 }
 #endif

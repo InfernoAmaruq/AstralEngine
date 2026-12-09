@@ -1,5 +1,4 @@
 uniform bool Fog_DoFog;
-uniform float Fog_CamNear;
 
 uniform Fog_Info {
     vec4 fogColor;
@@ -23,7 +22,7 @@ vec3 DoFog(float depth, vec3 CurrentColor, inout float fogOcclusion){
         vec3 fragPos;
         float finalDepth;
         if (depth <= 0){
-            depth = Fog_CamNear / (Fog_Far + 1);
+            depth = CamNear / (Fog_Far + 1);
             fragPos = ReconstructViewPos(UV,depth);
             finalDepth = Fog_Far + 1;
         } else {

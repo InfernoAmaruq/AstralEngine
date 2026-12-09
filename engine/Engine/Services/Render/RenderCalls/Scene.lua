@@ -23,7 +23,8 @@ local ShaderService = GetService("ShaderService")
 
 --- > GRAPHICS SHADERS
 
-local OITExtractShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/CameraComposite.glsl")
+local SSAO_SAMPLES = 32
+local OITExtractShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/CameraComposite.glsl", { Flags = { SSAO_Samples = SSAO_SAMPLES } })
 
 local BlurShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/BlurPass.glsl")
 
@@ -49,20 +50,53 @@ local LightCullShader = nil -- TODO
 
 -- > GET PRECOMPUTED ASSETS
 
-local SSAO_Noise_Image = lovr.data.newImage(4, 4, "rgba8")
+local SSAO_Noise_Image = lovr.data.newImage(4, 4, "rg8")
 SSAO_Noise_Image:mapPixel(function()
-    local x = math.random()
-    local y = math.random()
-    local Unit = vec2(x, y):normalize() * 255
-    return Unit.x, Unit.y
+    local a = math.random() * 2 * math.pi
+    return math.cos(a) * 0.5 + 0.5 * 255, math.sin(a) * 0.5 + 0.5 * 255
 end)
-local SSAO_Noise_Texture = AstralEngine.Graphics.NewTexture(SSAO_Noise_Image, { usage = { "sample" } })
+local SSAO_Noise_Texture = AstralEngine.Graphics.NewTexture(SSAO_Noise_Image, { usage = { "sample" }, linear = true })
+SSAO_Noise_Texture:setSampler(lovr.graphics.newSampler({ wrap = 'repeat', filter = 'linear' }))
 SSAO_Noise_Image:release()
 
 local BlurSampler = lovr.graphics.newSampler({ wrap = "clamp" })
 
 local ViewcullPass = lovr.graphics.newPass({depth = false})
 Renderer.PassStorage.AddPass(false, ViewcullPass, 1)
+
+local function randRange(a, b)
+    return a + (b - a) * math.random()
+end
+
+local function mix(a, b, t)
+    return a + (b - a) * t
+end
+
+local KernelT = {}
+
+for i = 0, SSAO_SAMPLES - 1 do
+    local x = randRange(-1, 1)
+    local y = randRange(-1, 1)
+    local z = randRange(0, 1)
+
+    local len = math.sqrt(x * x + y * y + z * z)
+    if len < 1e-6 then len = 1 end
+    x, y, z = x / len, y / len, z / len
+
+    local r = math.random()
+    local scale = i / SSAO_SAMPLES
+    scale = mix(0.1, 1, scale * scale)
+    x, y, z = x * r * scale, y * r * scale, z * r * scale
+
+    local Idx = i * 4 + 1
+    KernelT[Idx]     = x
+    KernelT[Idx + 1] = y
+    KernelT[Idx + 2] = z
+    KernelT[Idx + 3] = 0.0
+end
+
+local SSAO_Kernel_Buffer = lovr.graphics.newBuffer({layout = "std140", "vec4"}, SSAO_SAMPLES)
+SSAO_Kernel_Buffer:setData(KernelT)
 
 -- > MAIN SHADER METHODS
 
@@ -791,6 +825,8 @@ local function GetDrawFunc(IsSolid)
                     Buff2 = EnvComponent.__EnvHarmonics
                     Skybox = EnvComponent[1]
 
+                    local SkyboxShader = EnvComponent[15]
+
                     -- recalculate SH if we need to
 
                     if EnvComponent.__UpdateBuffers then
@@ -804,12 +840,11 @@ local function GetDrawFunc(IsSolid)
 
                         Pass:compute((Size + x - 1) / x, (Size + y - 1) / y, 6)
 
-                        Pass:setShader()
-
                         EnvComponent.__UpdateBuffers = false
                     end
 
                     if IsSolid then
+                        Pass:setShader(SkyboxShader)
                         Pass:skybox(Skybox)
                     end
                     -- uses a unique shader so we draw it first
@@ -967,11 +1002,11 @@ function Renderer.Composite()
         CompositePass:send("OIT_TexReveal", RevealTexture)
         CompositePass:send("OIT_TexDepth", DepthTexture)
         CompositePass:send("OIT_TexNormal", Camera[11])
+        CompositePass:send("CamNear", Near)
 
         -- fog
         CompositePass:send("Fog_DoFog", DoFog)
         if DoFog then
-            CompositePass:send("Fog_CamNear", Near)
             CompositePass:send("Fog_Info", FogData.__gpuBuffer)
         end
 
@@ -986,6 +1021,7 @@ function Renderer.Composite()
         CompositePass:send("ProjInv", InvProjection)
         CompositePass:send("ViewMatrix", ViewMatrix)
         CompositePass:send("SSAO_Noise", SSAO_Noise_Texture)
+        CompositePass:send("SSAO_Kernel", SSAO_Kernel_Buffer)
 
         CompositePass:setDepthWrite(false)
         CompositePass:setSampler("nearest")

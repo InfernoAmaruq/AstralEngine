@@ -1,6 +1,9 @@
 local Component = GetService("Component")
 
-local EmptySkybox = AstralEngine.Graphics.NewTexture(1, 1, 6, {type = "cube"})
+local SkyboxImg = lovr.data.newImage(1,1)
+SkyboxImg:setPixel(0,0,1,1,1,1)
+local EmptySkybox = AstralEngine.Graphics.NewTexture({SkyboxImg, SkyboxImg, SkyboxImg, SkyboxImg, SkyboxImg, SkyboxImg})
+SkyboxImg:release()
 
 local Environment = { Name = "Environment" }
 local Format = { "vec3", layout = "std430" }
@@ -29,7 +32,9 @@ local Indexes = {
 
     Gamma = 12,
     Exposure = 13,
-    Saturation = 14
+    Saturation = 14,
+
+    SkyboxShader = 15
 }
 
 local Mt = {
@@ -57,6 +62,8 @@ local Mt = {
 
             self[1] = v or EmptySkybox
             self.__UpdateBuffers = true
+        elseif k == "SkyboxShader" then
+            self[15] = v
         elseif k == "UseSkyboxHarmonics" then
             self[2] = not not v
             self.__UpdateBuffers = self[2]

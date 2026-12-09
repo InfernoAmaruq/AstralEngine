@@ -1,5 +1,7 @@
 #ifdef GL_FRAGMENT_SHADER
 
+uniform float CamNear;
+
 #include "PostProcessing/Bloom/Extract.glsl"
 #include "OIT/Composite.glsl"
 #include "PostProcessing/AO/SSAO.frag"
@@ -13,7 +15,7 @@ vec4 lovrmain() {
     float Fog;
     Color.rgb = DoFog(Depth, Color.rgb, Fog);
 
-    SSAO_GetValue(Normal, Depth, 1-Fog);
+    SSAO_GetValue(Normal, 1-Fog);
 
     GetBloom(Color.rgb);
 

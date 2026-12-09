@@ -14,12 +14,12 @@ local FINAL_TEXTURE = 29
 
 local TEX_DATA_CAMERA_TEXTURE = { samples = 1, usage = { "render", "sample" }, mipmaps = false, format = "rgba8" }
 
-local TEX_DATA_OIT = { format = "rg16f", samples = 4, usage = { "render", "sample" }, mipmaps = false }
+local TEX_DATA_OIT = { format = "rg16f", samples = 4, usage = { "render", "sample" }, mipmaps = false, linear = true }
 local TEX_DATA_DEPTH = { format = "d32f", samples = 4, usage = { "render", "sample" }, mipmaps = false, linear = true }
 
 local TEX_DATA_MSAA = { samples = 4, usage = { "render", "sample" }, mipmaps = false, format = "rgba8" }
 
-local TEX_DATA_AO = { format = "r16", usage = { "render", "sample" }, mipmaps = false, samples = 1 }
+local TEX_DATA_AO = { format = "r16", usage = { "render", "sample" }, mipmaps = false, samples = 1, linear = true }
 
 local CAMERA_PROJECTION = Enum({
     Perspective = 1,

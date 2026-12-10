@@ -16,7 +16,7 @@ Renderer.Late[#Renderer.Late + 1] = function()
     Renderer.SetPrimaryCamera = function(Camera)
         if Camera then
             if not CoreCamera and AstralEngine.Window then
-              RS.BindToStep("_REND_TO_PASS", Enum.StepPriority.RenderSubmit.Value, RenderFunc)
+              RS.BindToStep("_REND_TO_PASS", Enum.StepPriority.RenderSubmit, RenderFunc)
             end
             CoreCamera = Camera
         else

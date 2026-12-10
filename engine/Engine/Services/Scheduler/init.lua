@@ -7,14 +7,14 @@ local SLEEP = lovr.timer.sleep
 
 local Scheduler = {}
 
-local StatusEnum = Enum({
+local StatusEnum = Enum "TaskStatus" {
     Running = 1,
     Completed = 2,
     Failed = 3,
     Waiting = 4,
     Ready = 5,
     Unregistered = 6,
-}, "TaskStatus")
+}
 
 local StatusToEnum = {
     running = StatusEnum.Running,

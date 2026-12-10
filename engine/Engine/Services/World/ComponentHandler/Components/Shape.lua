@@ -5,13 +5,13 @@ local ShapeManager = GetService("AssetService").Shapes
 
 local Shape = {}
 
-local E = Enum({
+local E = Enum "ShapeType" {
     Box = 1,
     Capsule = 2,
     Cylinder = 3,
     Sphere = 4,
     Plane = 5,
-}, "ShapeType")
+}
 
 local WeakMt = {__mode = "v"}
 local MeshRegistry = setmetatable({},WeakMt)
@@ -19,7 +19,7 @@ local MeshRegistry = setmetatable({},WeakMt)
 Shape.Name = "Shape"
 
 local function GetShape(Type,x,y,z,SegX,SegY)
-  local Key = Type.Value.."-"..x..":"..y..":"..z..":"..(SegX or -1)..":"..(SegY or -1)
+  local Key = Type.."-"..x..":"..y..":"..z..":"..(SegX or -1)..":"..(SegY or -1)
 
   local Mesh = MeshRegistry[Key]
   if not Mesh then

@@ -18,7 +18,7 @@ do
     local BlacklistRaw = 1
     local WhitelistRaw = 2
 
-    Enum({ Blacklist = BlacklistRaw, Whitelist = WhitelistRaw }, "RaycastFilterType")
+    Enum "RaycastFilterType" { Blacklist = BlacklistRaw, Whitelist = WhitelistRaw }
 
     local RTF = {
         RecomputeTags = function(self)

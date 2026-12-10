@@ -47,11 +47,11 @@ LVRB.ConnectDevices = function()
     end
 
     InputService.IsDown = function(e)
-        return KeyArray[e.Value]
+        return KeyArray[e]
     end
 
-    local KBE = Enum(KB_AstralToLOVR, "KeyCode")
-    local ME = Enum(Mouse_AstralToLOVR, "UserInputType")
+    local KBE = Enum "KeyCode" (KB_AstralToLOVR)
+    local ME = Enum "UserInputType" (Mouse_AstralToLOVR)
 
     local function INPTOSTR(t)
         local s = [[Input: {
@@ -83,15 +83,15 @@ LVRB.ConnectDevices = function()
         if select("#", ...) > 3 then
             local t = { ... }
             for i, KEY in ipairs(t) do
-                t[i] = ToCASCode[KEY.Value] or KEY.Value
+                t[i] = ToCASCode[KEY] or KEY
             end
             return OGBIND(N, P, F, unpack(t))
         else
             local K1, K2, K3 = select(1, ...)
             K1, K2, K3 =
-                K1 and (ToCASCode[K1.Value] or K1.Value),
-                K2 and (ToCASCode[K2.Value] or K2.Value),
-                K3 and (ToCASCode[K3.Value] or K3.Value)
+                K1 and (ToCASCode[K1] or K1),
+                K2 and (ToCASCode[K2] or K2),
+                K3 and (ToCASCode[K3] or K3)
             return OGBIND(N, P, F, K1, K2, K3)
         end
     end
@@ -221,7 +221,7 @@ LVRB.ConnectDevices = function()
             Data.Mouse = nil
             Data.UserInputType = nil
 
-            CAS.__CALL(Enum.Value, Data)
+            CAS.__CALL(Enum, Data)
         end
     end
 
@@ -276,14 +276,14 @@ LVRB.LoadWindow = function()
 
     local SetCursorIcon = lovr.system.setCursorIcon
 
-    Enum({
+    Enum "CursorIconType" {
         Default = 1,
         Hand = 2,
         Crosshair = 3,
         IBeam = 4,
         HResize = 5,
         VResize = 6,
-    }, "CursorIconType")
+    }
 
     AstralEngine.Window.SetCursorIcon = function(Inp)
         SetCursorIcon(Inp and Inp.Name:lower() or "default")

@@ -42,7 +42,7 @@ local AssetManager = {
   Shapes = require("./Shapes.lua")
 }
 
-local TypeEnum = Enum({
+local TypeEnum = Enum "AssetType" {
     ImageData = 1,
     Font = 2,
     Mesh = 3,
@@ -52,7 +52,7 @@ local TypeEnum = Enum({
     Source = 7,
     RawBlob = 8,
     Material = 9,
-}, "AssetType")
+}
 
 -- All offspin values are mutable and allocated individually
 -- So, NewImage gives you a NEW image, it is on YOU to cache it later if need be

@@ -1,14 +1,14 @@
 local RawPhys = lovr.physics
 local Shapes = {}
 
-local ST = Enum({
+local ST = Enum "ColliderShape" {
     Box = 1,
     Sphere = 2,
     Cylinder = 3,
     Capsule = 4,
     Convex = 5,
     Mesh = 6,
-}, "ColliderShape")
+}
 
 local TypeToShapeName = {
     [ST.Box] = "BoxShape",

@@ -7,6 +7,8 @@ uniform mat4 ViewMatrix;
 layout(constant_id = 101) const int SSAO_Samples = 16;
 layout(constant_id = 102) const float SSAO_Bias = 0.025;
 layout(constant_id = 103) const float SSAO_Radius = 0.35;
+layout(constant_id = 104) const float SSAO_Color_Floor = 0;
+layout(constant_id = 105) const float SSAO_Color_Strength = 1.3;
 
 uniform sampler2D SSAO_Noise;
 layout(std140) buffer readonly SSAO_Kernel { vec4 Kernel[SSAO_Samples]; };
@@ -63,7 +65,13 @@ void SSAO_GetValue(vec3 normal, float mul){
 
   ao /= SSAO_Samples;
 
+  // remap blacks for a darker look
+
+  ao = clamp((ao - SSAO_Color_Floor) / (1.0 - SSAO_Color_Floor), 0.0, 1.0);
+  ao = clamp(1.0 - 1/SSAO_Color_Strength * (1.0 - ao), 0.0, 1.0);
   ao = smoothstep(0,1,ao);
+
   ao *= mul;
+
   SSAO_OUTPUT = vec4(1-ao);
 }

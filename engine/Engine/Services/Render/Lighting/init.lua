@@ -18,12 +18,12 @@ LightBuffer:setData(CacheTable)
 
 local LightRegistry = {} -- we use this to hold LightEntity = IdInBuffer registry
 
-local LightType = Enum({
+local LightType = Enum "LightType" {
     Point = 0,
     Spot = 1,
     Surface = 2,
     Directional = 3,
-}, "LightType")
+}
 
 Lighting.AddLight = function(LightEntity, EarlyLightComponent)
     local LC = EarlyLightComponent or LightEntity.Light
@@ -32,7 +32,7 @@ Lighting.AddLight = function(LightEntity, EarlyLightComponent)
     local Angle = LightEntity.Orientation
     local TargetAngle = LC.Angle or -1
 
-    local Type = (LC.Type or LightType.Point).Value
+    local Type = (LC.Type or LightType.Point)
 
     Angle = Angle and Angle:direction() or vec3(0, 0, 1)
 

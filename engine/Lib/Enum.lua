@@ -1,29 +1,4 @@
-local function NewIndex()
-    error("CANNOT WRITE TO ENUM")
-end
-
-local function EnumToString(t)
-    return t.Name or "__UNDEFINED"
-end
-
 local Enums = {}
-
-local TYPE = rtype or type
-local function Sub(a, b)
-    return (TYPE(a) == "table" and a.Value or a) - (TYPE(b) == "table" and b.Value or b)
-end
-
-local function Add(a, b)
-    return (TYPE(a) == "table" and a.Value or a) + (TYPE(b) == "table" and b.Value or b)
-end
-
-local function ValEq(a, b)
-    return (TYPE(a) == "table" and a.Value or a) == (TYPE(b) == "table" and b.Value or b)
-end
-
-local function NameEq(a, b)
-    return (TYPE(a) == "table" and a.Name or a) == (TYPE(b) == "table" and b.Name or b)
-end
 
 local Funcs = {
     GetTop = function(self)
@@ -40,90 +15,55 @@ local Funcs = {
         end
         return n, Name, Val
     end,
-}
-
-local function ProcessMember(K, V, EnumName, UseNameEq)
-    local DATA = {
-        Name = K,
-        Value = V,
-    }
-
-    local t = setmetatable({}, {
-        __newindex = NewIndex,
-        __index = DATA,
-        __tostring = EnumToString,
-        __add = Add,
-        __sub = Sub,
-        __eq = UseNameEq and NameEq or ValEq,
-        __type = "Enum." .. EnumName,
-    })
-
-    return t
-end
-
-local function NewEnum(_, t, Name, Options)
-    assert(Name, "No enum name provided!")
-
-    assert(not Enums[Name], "ENUM WITH NAME [" .. Name .. "] ALREADY CREATED")
-    local Proxy = {}
-    local DATA = {}
-
-    local Opt = Options or {}
-
-    local NameEqCheck = Opt.NameEquality
-
-    for K, V in pairs(t) do
-        DATA[K] = ProcessMember(K, V, Name, NameEqCheck)
-    end
-
-    if Name then
-        Enums[Name] = Proxy
-    end
-
-    local Append
-    if Opt.CanAppend then
-        Append = function(k, val)
-            if type(k) == "table" then -- using a table
-                for i, v in pairs(k) do
-                    DATA[i] = ProcessMember(i, v, Name, NameEqCheck)
-                end
-            else -- just a single value
-                DATA[k] = ProcessMember(k, val, Name, NameEqCheck)
-            end
+    __Append = function(self,e,v)
+        if (type(e) == "table") then
+          for i,v in pairs(e) do
+            rawset(self,i,v)
+          end
+        else
+          rawset(self,e,v)
         end
     end
+}
 
-    Name = Name or "__UNNAMED"
-    return setmetatable(Proxy, {
-        __index = function(_, k)
-            if Funcs[k] then
-                return Funcs[k]
-            end
-            if k == "__Append" and Opt.CanAppend then
-                return Append
-            elseif k == "__HEADER" then
-                return Head
-            else
-                local v = DATA[k]
-                if not v and Opt.Strict ~= false then
-                    error("Unknown enum")
-                end
-                return v
-            end
-        end,
-        __newindex = NewIndex,
+local OnIndex = function(e,n)
+  if Funcs[n] then return Funcs[n] end
+  error("Unknown enum: "..n.." in "..e.__name)
+end
+
+local BaseMT = {__index = OnIndex}
+
+local function NewEnum(_, Name)
+  assert(type(Name) == "string", "Name is not a string")
+  assert(not Enums[Name], "Enum with name ["..Name.."] already exists")
+
+  local Created = false
+  return function(E)
+    if Created then error("Attempt to call Enum constructor a 2nd time") end
+    Created = true
+
+    local Data = {}
+
+    for i,v in pairs(E) do
+      Data[i] = v
+    end
+
+    Data.__name = Name
+
+    local Proxy = {}
+
+    Enums[Name] = Proxy
+
+    setmetatable(Proxy, {__index = Data, __type == "Enum."..Name,
         __pairs = function()
-            return next, DATA, nil
-        end,
-        __type = "Enum.Registry." .. Name,
-        __tostring = function()
-            local S = "ENUM: " .. Name .. " {\n"
-            for NAME, ID in pairs(DATA) do
-                S = S .. "      " .. NAME .. " = " .. ID.Value .. ";\n"
-            end
-            return S .. "}"
+            return next, Data, nil
         end,
     })
+    setmetatable(Data, BaseMT)
+
+    return Proxy
+  end
 end
+
 
 return setmetatable(Enums, { __call = NewEnum })

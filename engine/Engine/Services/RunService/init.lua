@@ -24,8 +24,7 @@ Data.__RawUnbind = function(Name)
     Data.__BoundToStep[Data.__UsedNames[Name]][Name] = nil
 end
 
-local EnumName = "StepPriority"
-_G["Enum"]({
+Enum "StepPriority" {
     CPUUpdate = 250,
     RenderSceneSolid = 600,
     RenderSceneTransparent = 700,
@@ -34,7 +33,7 @@ _G["Enum"]({
     RenderSubmit = 950,
     RenderMirror = 970,
     Physics = 1250,
-}, EnumName, { CanAppend = true })
+}
 
 Data.__TEMPBIND = function(n, Priority, F)
     Priority = type(Priority) == "number" and Priority or Priority.Value
@@ -52,7 +51,7 @@ Data.__UNBIND_TEMP = function(F, P)
 end
 
 Data.BindToStep = function(Name, Priority, F)
-    Priority = type(Priority) == "number" and Priority or Priority.Value
+    Priority = type(Priority) == "number" and Priority or nil
     assert(math.floor(Priority) == Priority, Priority .. " NOT AN INT")
 
     local IsUsed = Data.__UsedNames[Name]

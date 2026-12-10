@@ -18,12 +18,12 @@ Controller.UpdateMappings = lovr.system.controllerUpdateMappings
 
 local sys = lovr.system
 
-Enum({
+Enum "ControllerAxis" {
     Left = "axisleft",
     Right = "axisright",
     LeftTrigger = "triggerleft",
     RightTrigger = "triggerright",
-}, "ControllerAxis")
+}
 
 local bit = bit
 
@@ -80,7 +80,8 @@ end
 for i, v in pairs(EnumToId) do
     EnumToId[i] = bit.bor(v, bit.lshift(1, 9))
 end
-Enum(EnumToId, "Controller", EnumConfig)
+
+Enum "Controller" (EnumToId)
 
 local ControllerRegistry = {}
 

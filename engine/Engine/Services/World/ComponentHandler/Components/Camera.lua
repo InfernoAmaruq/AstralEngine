@@ -21,11 +21,11 @@ local TEX_DATA_MSAA = { samples = 4, usage = { "render", "sample" }, mipmaps = f
 
 local TEX_DATA_AO = { format = "r16", usage = { "render", "sample" }, mipmaps = false, samples = 1, linear = true }
 
-local CAMERA_PROJECTION = Enum({
+local CAMERA_PROJECTION = Enum "CameraProjectionType" {
     Perspective = 1,
     Orthographic = 2,
     Other = 3,
-}, "CameraProjectionType")
+}
 
 -- DEFINITION
 

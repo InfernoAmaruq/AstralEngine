@@ -4,10 +4,10 @@ end
 
 local AudioMesh = { Name = "AudioMesh" }
 
-local AudioMeshType = Enum({
+local AudioMeshType = Enum "AudioMeshType" {
     Inherited = 1,
     Manual = 2,
-}, "AudioMeshType")
+}
 
 ---@class AudioMesh: Component
 

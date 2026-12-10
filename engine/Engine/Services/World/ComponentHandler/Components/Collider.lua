@@ -7,10 +7,10 @@ local WorldSer = GetService("Entity")
 local Signal = require("@Engine/Lib/Signal.lua")
 local bit = bit
 
-local INHM = Enum({
+local INHM = Enum"ColliderSizeInheritance" {
     None = 0,
     Root = 1,
-},"ColliderSizeInheritance")
+}
 
 local Collider = {
     Name = "Collider",

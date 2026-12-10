@@ -6,10 +6,10 @@ local bit = bit
 
 local Entity = {}
 
-local PREALLOCSIZE = 50
+local PREALLOCSIZE = 30
 local SHIFT = 24
-local RESIZEAT = 2 / 3
-local RESIZESTEP = 1.25
+local RESIZEAT = 9 / 10
+local RESIZESTEP = 1.1
 
 Entity.Alive = {}
 Entity.Capacity = 0 -- points to highest id
@@ -162,7 +162,7 @@ Entity.__ConnectDestructors = function()
 
     local RS = GetService("RunService")
 
-    Enum.StepPriority.__Append({
+    Enum.StepPriority:__Append({
         EntityDestruction = 496,
         ComponentDestruction = 497,
     })

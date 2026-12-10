@@ -6,7 +6,7 @@ local Material = {}
 Material.Name = "Material"
 Material.Userdata = {}
 
-local MaterialFitMode = Enum({ Stretch = 0, Tile = 1, Crop = 2 }, "MaterialFitMode")
+local MaterialFitMode = Enum "MaterialFitMode" { Stretch = 0, Tile = 1, Crop = 2 }
 
 Material.Userdata.EmptyMatrix = Mat4(
     0,
@@ -77,7 +77,7 @@ local Mt = {
         elseif k == "UVScale" then
             return vec2(self[2])
         elseif k == "FitMode" then
-            return rawget(self, "__FitEnum")
+            return self[5]
         elseif k == "UseNearest" then
             return self[6]
         end
@@ -95,8 +95,7 @@ local Mt = {
         elseif k == "UVScale" then
             self[2]:set(v)
         elseif k == "FitMode" then
-            rawset(self, "__FitEnum", v)
-            self[5] = v.Value
+            self[5] = v
         elseif k == "UseNearest" then
             self[6] = v
         end
@@ -127,8 +126,7 @@ Material.New = function(Data, Ent)
     Storage[10] = GlowColor
 
     local FitMode = Data.FitMode or MaterialFitMode.Stretch
-    Storage.__FitEnum = FitMode
-    Storage[5] = FitMode.Value
+    Storage[5] = FitMode
     Storage[6] = Data.UseNearest or false
 
     if Storage[7] and Storage[7].Properties then

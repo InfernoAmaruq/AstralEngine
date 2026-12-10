@@ -1105,9 +1105,9 @@ end
 Renderer.Late[#Renderer.Late + 1] = function()
     local RS = GetService("RunService")
 
-    RS.BindToStep("_REND_SCENE_SOLID", Enum.StepPriority.RenderSceneSolid.Value, Renderer.DrawSolid)
-    RS.BindToStep("_REND_SCENE_TRANS", Enum.StepPriority.RenderSceneTransparent.Value, Renderer.DrawTransparent)
-    RS.BindToStep("_REND_SCENE_COMPOSITE", Enum.StepPriority.RenderSceneComposite.Value, Renderer.Composite)
+    RS.BindToStep("_REND_SCENE_SOLID", Enum.StepPriority.RenderSceneSolid, Renderer.DrawSolid)
+    RS.BindToStep("_REND_SCENE_TRANS", Enum.StepPriority.RenderSceneTransparent, Renderer.DrawTransparent)
+    RS.BindToStep("_REND_SCENE_COMPOSITE", Enum.StepPriority.RenderSceneComposite, Renderer.Composite)
 end
 
 function Renderer.__OnRenderTargetReady()

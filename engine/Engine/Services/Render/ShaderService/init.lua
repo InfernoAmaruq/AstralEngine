@@ -1,9 +1,9 @@
 local ShaderService = {}
 
-local ShaderType = Enum({
+local ShaderType = Enum "ShaderType" {
     Compute = 1,
     Graphics = 2,
-}, "ShaderType")
+}
 
 local ShaderPath = { "@Engine/Engine/Services/Render/Shaders/", "@Src/Assets/Shaders/" }
 

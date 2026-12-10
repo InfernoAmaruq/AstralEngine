@@ -26,7 +26,7 @@ local Funcs = {
     end
 }
 
-local OnIndex = function(e,n)
+local OnIndex = function(_,n)
   if Funcs[n] then return Funcs[n] end
   error("Unknown enum: "..n)
 end

@@ -28,10 +28,23 @@ local Funcs = {
 
 local OnIndex = function(e,n)
   if Funcs[n] then return Funcs[n] end
-  error("Unknown enum: "..n.." in "..e.__name)
+  error("Unknown enum: "..n)
 end
 
 local BaseMT = {__index = OnIndex}
+
+local Iterator = function(self)
+  return next, self.__Data, nil
+end
+
+local EnumToString = function(self)
+  local s = self.__Name..":\n"
+  for i,v in pairs(self.__Data) do
+    s = s.."\t"..i.." -> "..v.."\n"
+  end
+
+  return s
+end
 
 local function NewEnum(_, Name)
   assert(type(Name) == "string", "Name is not a string")
@@ -48,17 +61,14 @@ local function NewEnum(_, Name)
       Data[i] = v
     end
 
-    Data.__name = Name
-
-    local Proxy = {}
+    local Proxy = {__Data = Data, __Name = Name}
 
     Enums[Name] = Proxy
 
     setmetatable(Proxy, {__index = Data, __type == "Enum."..Name,
-        __pairs = function()
-            return next, Data, nil
-        end,
-    })
+        __pairs = Iterator,
+        __tostring =EnumToString
+      })
     setmetatable(Data, BaseMT)
 
     return Proxy

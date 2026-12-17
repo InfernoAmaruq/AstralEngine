@@ -37,6 +37,7 @@ layout(set = 2) readonly buffer INSTANCE_Scale {
 #endif
 
 #ifdef GL_FRAGMENT_SHADER
+
 Surface linearMaterial(inout Surface surface) {
   surface.baseColor = Color * texture(sampler2D(ColorTexture, Material_PixelSampler),UV);
   surface.emissive = Material.glow.rgb * Material.glow.a * texture(sampler2D(GlowTexture,Material_PixelSampler),UV).rgb;
@@ -74,13 +75,15 @@ Surface getMaterialSurface(){
 
     return s;
 }
+
 #else
 
 #define MATERIAL_FIT_MODE_STRETCH 0
 #define MATERIAL_FIT_MODE_TILE 1
 #define MATERIAL_FIT_MODE_CROP 2
+#define MATERIAL_FIT_MODE_SCREEN_SPACE 3
 
-void Material_GetUV(inout vec2 UV){
+void Material_GetUV(inout vec2 UV, vec4 p){
     int FitMode = Material_FitMode;
 
     if (FitMode == MATERIAL_FIT_MODE_TILE){
@@ -101,13 +104,16 @@ void Material_GetUV(inout vec2 UV){
             AbsScale = Material_Scale.zy;
 
         UV = UV * AbsScale;
-    }
-    else if (FitMode == MATERIAL_FIT_MODE_CROP){
+    } else if (FitMode == MATERIAL_FIT_MODE_CROP){
         vec2 ImageSize = textureSize(ColorTexture,0);
 
         float ImageAspect = ImageSize.x / ImageSize.y;
 
         UV.x = UV.x / ImageAspect + 0.25;
+    } else if (FitMode == MATERIAL_FIT_MODE_SCREEN_SPACE){
+        vec3 ndc = p.xyz / p.w;
+        vec2 screenPx = (ndc.xy * 0.5 + 0.5); // doesnt work right cause of interpolation :catShrug:. Will need to be a fragment shader
+        UV = screenPx;
     }
 
     vec4 MatUV = Material_UV;

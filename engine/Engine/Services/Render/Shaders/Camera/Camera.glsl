@@ -25,7 +25,7 @@ vec4 lovrmain(){
         p = DefaultPosition;
     }
 
-    Material_GetUV(UV);
+    Material_GetUV(UV, p);
 
     return p;
 }

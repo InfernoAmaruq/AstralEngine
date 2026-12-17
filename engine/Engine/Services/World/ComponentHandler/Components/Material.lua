@@ -6,7 +6,7 @@ local Material = {}
 Material.Name = "Material"
 Material.Userdata = {}
 
-local MaterialFitMode = Enum "MaterialFitMode" { Stretch = 0, Tile = 1, Crop = 2 }
+local MaterialFitMode = Enum "MaterialFitMode" { Stretch = 0, Tile = 1, Crop = 2, ScreenSpace = 3 }
 
 Material.Userdata.EmptyMatrix = Mat4(
     0,

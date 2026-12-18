@@ -136,8 +136,8 @@ typedef enum {
     OS_HAND_CURSOR,
     OS_HRESIZE_CURSOR,
     OS_VRESIZE_CURSOR,
+    OS_CURSOR_COUNT
 } os_cursor_icon;
-#define OS_CURSOR_COUNT 6
 
 typedef enum {
   BUTTON_PRESSED,
@@ -145,7 +145,12 @@ typedef enum {
 } os_button_action;
 
 typedef enum {
-  OS_PERMISSION_AUDIO_CAPTURE
+  OS_PERMISSION_AUDIO_CAPTURE,
+  OS_PERMISSION_HAND_TRACKING,
+  OS_PERMISSION_EYE_TRACKING,
+  OS_PERMISSION_BODY_TRACKING,
+  OS_PERMISSION_ANCHOR_TRACKING,
+  OS_PERMISSION_COUNT
 } os_permission;
 
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -155,21 +160,55 @@ typedef enum {
 } os_linux_platform;
 #endif
 
-typedef void fn_quit(void);
-typedef void fn_visible(bool visible);
-typedef void fn_focus(bool focused);
-typedef void fn_resize(uint32_t width, uint32_t height);
-typedef void fn_key(os_button_action action, os_key key, uint32_t scancode, bool repeat);
-typedef void fn_text(uint32_t codepoint);
-typedef void fn_mouse_button(int button, bool pressed);
-typedef void fn_mouse_move(double x, double y);
-typedef void fn_mousewheel_move(double deltaX, double deltaY);
-typedef void fn_file_drop(const char* path);
-typedef void fn_permission(os_permission permission, bool granted);
+typedef enum {
+  OS_EVENT_QUIT,
+  OS_EVENT_VISIBLE,
+  OS_EVENT_HOVER,
+  OS_EVENT_FOCUS,
+  OS_EVENT_RESIZE,
+  OS_EVENT_KEY_DOWN,
+  OS_EVENT_KEY_UP,
+  OS_EVENT_TEXT,
+  OS_EVENT_MOUSE_DOWN,
+  OS_EVENT_MOUSE_UP,
+  OS_EVENT_MOUSE_MOVE,
+  OS_EVENT_MOUSE_SCROLL,
+  OS_EVENT_FILE_DROP,
+  OS_EVENT_PERMISSION,
 #ifdef LOVR_ENABLE_CONTROLLER
-typedef void fn_joystick_connection(int jid, bool connected);
-typedef void fn_joystick_button(int jid, int button, bool newState);
+  OS_EVENT_JOYSTICK_CONNECT,
+  OS_EVENT_JOYSTICK_BUTTON
 #endif
+} os_event_type;
+
+typedef struct {
+  os_event_type type;
+  union {
+    struct { bool visible; };
+    struct { bool hovered; };
+    struct { bool focused; };
+    struct { uint32_t width, height; };
+    struct { os_key key; uint32_t scancode; bool repeat; };
+    struct { uint32_t codepoint; };
+    struct { int button; };
+    struct { double x, y; };
+    struct { const char* path; };
+    struct { os_permission permission; bool granted; };
+#ifdef LOVR_ENABLE_CONTROLLER
+    struct { int jid; union {
+      struct {
+        bool jState;
+      };
+      struct {
+        int jButton;
+        bool jButtonState;
+      };
+    }; };
+#endif
+  };
+} os_event;
+
+typedef void fn_event(os_event* event);
 
 bool os_init(void);
 void os_destroy(void);
@@ -178,6 +217,7 @@ uint32_t os_get_core_count(void);
 void os_open_console(void);
 double os_get_time(void);
 void os_sleep(double seconds);
+bool os_has_permission(os_permission permission);
 void os_request_permission(os_permission permission);
 const char* os_get_clipboard_text(void);
 void os_set_clipboard_text(const char* text);
@@ -186,18 +226,8 @@ void os_thread_attach(void);
 void os_thread_detach(void);
 void os_thread_set_name(const char* name);
 
+void os_on_event(fn_event* callback);
 void os_poll_events(double timeout);
-void os_on_quit(fn_quit* callback);
-void os_on_visible(fn_visible* callback);
-void os_on_focus(fn_focus* callback);
-void os_on_resize(fn_resize* callback);
-void os_on_key(fn_key* callback);
-void os_on_text(fn_text* callback);
-void os_on_mouse_button(fn_mouse_button* callback);
-void os_on_mouse_move(fn_mouse_move* callback);
-void os_on_mousewheel_move(fn_mousewheel_move* callback);
-void os_on_file_drop(fn_file_drop* callback);
-void os_on_permission(fn_permission* callback);
 
 void* os_vm_init(size_t size);
 bool os_vm_free(void* p, size_t size);
@@ -207,6 +237,7 @@ bool os_vm_release(void* p, size_t size);
 bool os_window_open(const os_window_config* config);
 bool os_window_is_open(void);
 bool os_window_is_visible(void);
+bool os_window_is_hovered(void);
 bool os_window_is_focused(void);
 bool os_window_is_fullscreen(void);
 void os_window_set_fullscreen(bool fullscreen);

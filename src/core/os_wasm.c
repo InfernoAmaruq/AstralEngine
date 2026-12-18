@@ -9,14 +9,7 @@
 #define CANVAS "#canvas"
 
 static struct {
-  fn_quit* onQuitRequest;
-  fn_visible* onWindowVisible;
-  fn_focus* onWindowFocus;
-  fn_resize* onWindowResize;
-  fn_key* onKeyboardEvent;
-  fn_mouse_button* onMouseButton;
-  fn_mouse_move* onMouseMove;
-  fn_mousewheel_move* onMouseWheelMove;
+  fn_event* callback;
   os_mouse_mode mouseMode;
   long mouseX;
   long mouseY;
@@ -25,25 +18,27 @@ static struct {
 } state;
 
 static const char* onBeforeUnload(int type, const void* unused, void* userdata) {
-  if (state.onQuitRequest) {
-    state.onQuitRequest();
-  }
+  state.callback(&(os_event) { .type = OS_EVENT_QUIT });
   return NULL;
 }
 
 static EM_BOOL onVisibilityChanged(int type, const EmscriptenVisibilityChangeEvent* visibility, void* userdata) {
-  if (state.onWindowVisible) {
-    state.onWindowVisible(!visibility->hidden);
-    return true;
-  }
+  state.callback(&(os_event) { .type = OS_EVENT_VISIBLE, .visible = !visibility->hidden });
+  return false;
+}
+
+static EM_BOOL onMouseEnter(int type, const EmscriptenMouseEvent* data, void* userdata) {
+  state.callback(&(os_event) { .type = OS_EVENT_HOVER, .hovered = true });
+  return false;
+}
+
+static EM_BOOL onMouseLeave(int type, const EmscriptenMouseEvent* data, void* userdata) {
+  state.callback(&(os_event) { .type = OS_EVENT_HOVER, .hovered = false });
   return false;
 }
 
 static EM_BOOL onFocusChanged(int type, const EmscriptenFocusEvent* data, void* userdata) {
-  if (state.onWindowFocus) {
-    state.onWindowFocus(type == EMSCRIPTEN_EVENT_FOCUS);
-    return true;
-  }
+  state.callback(&(os_event) { .type = OS_EVENT_FOCUS, .focused = type == EMSCRIPTEN_EVENT_FOCUS });
   return false;
 }
 
@@ -57,10 +52,8 @@ static EM_BOOL onResize(int type, const EmscriptenUiEvent* data, void* userdata)
     state.width = (uint32_t) width;
     state.height = (uint32_t) height;
     emscripten_set_canvas_element_size(CANVAS, state.width, state.height);
-    if (state.onWindowResize) {
-      state.onWindowResize(state.width, state.height);
-      return true;
-    }
+    state.callback(&(os_event) { .type = OS_EVENT_RESIZE, .width = state.width, .height = state.height });
+    return true;
   }
 
   return false;
@@ -75,11 +68,10 @@ static EM_BOOL onMouseButton(int type, const EmscriptenMouseEvent* data, void* u
     default: return false;
   }
 
-  bool pressed = type == EMSCRIPTEN_EVENT_MOUSEDOWN;
-
-  if (state.onMouseButton) {
-    state.onMouseButton(button, pressed);
-  }
+  state.callback(&(os_event) {
+    .type = type == EMSCRIPTEN_EVENT_MOUSEDOWN ? OS_EVENT_MOUSE_DOWN : OS_EVENT_MOUSE_UP,
+    .button = button
+  });
 
   return false;
 }
@@ -92,16 +84,12 @@ static EM_BOOL onMouseMove(int type, const EmscriptenMouseEvent* data, void* use
     state.mouseX = data->targetX;
     state.mouseY = data->targetY;
   }
-  if (state.onMouseMove) {
-    state.onMouseMove(state.mouseX, state.mouseY);
-  }
+  state.callback(&(os_event) { .type = OS_EVENT_MOUSE_MOVE, .x = state.mouseX, .y = state.mouseY });
   return false;
 }
 
 static EM_BOOL onMouseWheelMove(int type, const EmscriptenWheelEvent* data, void* userdata) {
-  if (state.onMouseWheelMove) {
-    state.onMouseWheelMove(data->deltaX, -data->deltaY);
-  }
+  state.callback(&(os_event) { .type = OS_EVENT_MOUSE_SCROLL, .x = data->deltaX, .y = -data->deltaY });
   return false;
 }
 
@@ -196,11 +184,12 @@ static EM_BOOL onKeyEvent(int type, const EmscriptenKeyboardEvent* data, void* u
     default: return false;
   }
 
-  os_button_action action = type == EMSCRIPTEN_EVENT_KEYDOWN ? BUTTON_PRESSED : BUTTON_RELEASED;
-
-  if (state.onKeyboardEvent) {
-    state.onKeyboardEvent(action, key, scancode, data->repeat);
-  }
+  state.callback(&(os_event) {
+    .type = type == EMSCRIPTEN_EVENT_KEYDOWN ? OS_EVENT_KEY_DOWN : OS_EVENT_KEY_UP,
+    .key = key,
+    .scancode = scancode,
+    .repeat = data->repeat
+  });
 
   return false;
 }
@@ -208,6 +197,8 @@ static EM_BOOL onKeyEvent(int type, const EmscriptenKeyboardEvent* data, void* u
 bool os_init(void) {
   emscripten_set_beforeunload_callback(NULL, onBeforeUnload);
   emscripten_set_visibilitychange_callback(CANVAS, true, onVisibilityChanged);
+  emscripten_set_mouseenter_callback(CANVAS, NULL, true, onMouseEnter);
+  emscripten_set_mouseleave_callback(CANVAS, NULL, true, onMouseLeave);
   emscripten_set_focus_callback(CANVAS, NULL, true, onFocusChanged);
   emscripten_set_blur_callback(CANVAS, NULL, true, onFocusChanged);
   emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, NULL, true, onResize);
@@ -228,6 +219,8 @@ bool os_init(void) {
 void os_destroy(void) {
   emscripten_set_beforeunload_callback(NULL, NULL);
   emscripten_set_visibilitychange_callback(CANVAS, true, NULL);
+  emscripten_set_mouseenter_callback(CANVAS, NULL, true, NULL);
+  emscripten_set_mouseleave_callback(CANVAS, NULL, true, NULL);
   emscripten_set_focus_callback(CANVAS, NULL, true, NULL);
   emscripten_set_blur_callback(CANVAS, NULL, true, NULL);
   emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, NULL, true, NULL);
@@ -256,6 +249,10 @@ double os_get_time(void) {
 
 void os_sleep(double seconds) {
   emscripten_sleep((unsigned int) (seconds * 1000. + .5));
+}
+
+bool os_has_permission(os_permission permission) {
+  return true;
 }
 
 void os_request_permission(os_permission permission) {
@@ -297,6 +294,10 @@ void os_thread_detach(void) {
 
 void os_thread_set_name(const char* name) {
   //
+}
+
+void os_on_event(fn_event* callback) {
+  state.callback = callback;
 }
 
 void os_poll_events(double timeout) {

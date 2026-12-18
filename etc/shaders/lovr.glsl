@@ -213,28 +213,6 @@ vec4 getPixel(samplerCubeArray t, vec4 coord) { return texture(t, coord); }
 #endif
 
 #ifdef GL_FRAGMENT_SHADER
-// Surface contains all light-independent data needed for shading.  It can be calculated once per
-// pixel and reused for multiple lights.  It stores information from the vertex shader and material
-// inputs.  The Surface can be initialized using initSurface, and is passed into the other lighting
-// functions.  Everything is in world space.
-struct Surface {
-  vec3 position; // Position of fragment
-  vec3 normal; // Includes normal mapping
-  vec3 geometricNormal; // Raw normal from vertex shader
-  vec3 view; // The direction from the fragment to the camera
-  vec3 reflection; // The view vector reflected about the normal
-
-  vec3 f0;
-  vec3 diffuse;
-  vec3 emissive;
-  vec4 baseColor;
-  float metalness;
-  float roughness;
-  float roughness2;
-  float occlusion;
-  float clearcoat;
-  float clearcoatRoughness;
-};
 
 #define TangentMatrix getTangentMatrix()
 
@@ -456,6 +434,9 @@ vec3 tonemap(vec3 x) {
   float e = 0.14;
   return (x * (a * x + b)) / (x * (c * x + d) + e);
 }
+
+#include "pbr.glsl"
+
 #endif
 
 vec3 gammaToLinear(vec3 color) {

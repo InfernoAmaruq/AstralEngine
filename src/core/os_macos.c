@@ -23,7 +23,6 @@
 
 static struct {
   uint64_t frequency;
-  fn_permission* onPermissionEvent;
 } state;
 
 bool os_init(void) {
@@ -72,58 +71,61 @@ void os_sleep(double seconds) {
 
 typedef void (^PermissionHandler)(BOOL granted);
 
+bool os_has_permission(os_permission permission) {
+  if (permission == OS_PERMISSION_AUDIO_CAPTURE) {
+    id AVCaptureDevice = cls(AVCaptureDevice);
+
+    // If on old OS without permissions check, permission is implicitly granted
+    if (!class_respondsToSelector(AVCaptureDevice, sel_getUid("authorizationStatusForMediaType:"))) {
+      return true;
+    }
+
+    return msg1(AVAuthorizationStatus, AVCaptureDevice, "authorizationStatusForMediaType:", AVMediaType, AVMediaTypeAudio) == AVAuthorizationStatusAuthorized;
+  }
+
+  return true;
+}
+
 void os_request_permission(os_permission permission) {
   if (permission == OS_PERMISSION_AUDIO_CAPTURE) {
     id AVCaptureDevice = cls(AVCaptureDevice);
 
     // If on old OS without permissions check, permission is implicitly granted
     if (!class_respondsToSelector(AVCaptureDevice, sel_getUid("authorizationStatusForMediaType:"))) {
-      if (state.onPermissionEvent) state.onPermissionEvent(permission, true);
+      glfwState.callback(&(os_event) { .type = OS_EVENT_PERMISSION, .permission = permission, .granted = true });
       return;
     }
 
 #if TARGET_OS_IOS || (defined(MAC_OS_X_VERSION_10_14) && __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_14)
-    __block fn_permission* callback = state.onPermissionEvent;
+    __block fn_event* callback = glfwState.callback;
     PermissionHandler handler = ^(BOOL granted) {
       dispatch_async(dispatch_get_main_queue(), ^{
-        if (callback) callback(OS_PERMISSION_AUDIO_CAPTURE, granted);
+        callback(&(os_event) {
+          .type = OS_EVENT_PERMISSION,
+          .permission = OS_PERMISSION_AUDIO_CAPTURE,
+          .granted = true
+        });
       });
     };
 
     switch (msg1(AVAuthorizationStatus, AVCaptureDevice, "authorizationStatusForMediaType:", AVMediaType, AVMediaTypeAudio)) {
       case AVAuthorizationStatusAuthorized:
-        if (state.onPermissionEvent) state.onPermissionEvent(permission, true);
+        glfwState.callback(&(os_event) { .type = OS_EVENT_PERMISSION, .permission = permission, .granted = true });
         break;
       case AVAuthorizationStatusNotDetermined:
         msg2(void, AVCaptureDevice, "requestAccessForMediaType:completionHandler:", AVMediaType, AVMediaTypeAudio, PermissionHandler, handler);
         break;
       case AVAuthorizationStatusDenied:
-        if (state.onPermissionEvent) state.onPermissionEvent(permission, false);
+        glfwState.callback(&(os_event) { .type = OS_EVENT_PERMISSION, .permission = permission, .granted = false });
         break;
       case AVAuthorizationStatusRestricted:
-        if (state.onPermissionEvent) state.onPermissionEvent(permission, false);
+        glfwState.callback(&(os_event) { .type = OS_EVENT_PERMISSION, .permission = permission, .granted = false });
         break;
     }
 #else
 #error "Unsupported macOS target"
 #endif
   }
-}
-
-void* os_vm_init(size_t size) {
-  return mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-}
-
-bool os_vm_free(void* p, size_t size) {
-  return !munmap(p, size);
-}
-
-bool os_vm_commit(void* p, size_t size) {
-  return !mprotect(p, size, PROT_READ | PROT_WRITE);
-}
-
-void os_on_permission(fn_permission* callback) {
-  state.onPermissionEvent = callback;
 }
 
 void os_thread_attach(void) {

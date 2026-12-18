@@ -8,6 +8,7 @@
 #define BODY_JOINT_COUNT 24
 #define MAX_LAYERS 10
 
+struct Mesh;
 struct Model;
 struct ModelData;
 struct Texture;
@@ -21,10 +22,17 @@ typedef enum {
   SKELETON_NATURAL
 } ControllerSkeletonMode;
 
+typedef enum {
+  ORIGIN_LOCAL,
+  ORIGIN_FLOOR,
+  ORIGIN_BOUNDS,
+  ORIGIN_WORLD,
+  ORIGIN_WINDOW,
+  MAX_ORIGINS
+} HeadsetOrigin;
+
 typedef struct {
   bool debug;
-  bool seated;
-  bool mask;
   bool stencil;
   bool antialias;
   bool hdr;
@@ -34,6 +42,13 @@ typedef struct {
   bool submitDepth;
   bool overlay;
   uint32_t overlayOrder;
+  struct {
+    float width;
+    float height;
+    float depth;
+    bool fullscreen;
+  } window;
+  HeadsetOrigin origin;
   ControllerSkeletonMode controllerSkeleton;
   uint32_t extensionCount;
   char* extensions;
@@ -63,6 +78,7 @@ typedef struct {
   bool proximity;
   bool refreshRate;
   bool viveTrackers;
+  bool window;
 } HeadsetFeatures;
 
 typedef enum {
@@ -71,6 +87,11 @@ typedef enum {
   FOVEATION_MEDIUM,
   FOVEATION_HIGH
 } FoveationLevel;
+
+typedef enum {
+  FOVEATION_FIXED,
+  FOVEATION_EYE_TRACKED
+} FoveationMode;
 
 typedef enum {
   PASSTHROUGH_OPAQUE,
@@ -159,11 +180,15 @@ bool lovrHeadsetIsConnected(void);
 const char* lovrHeadsetGetName(void);
 const char* lovrHeadsetGetDriver(void);
 void lovrHeadsetGetFeatures(HeadsetFeatures* features);
-bool lovrHeadsetIsSeated(void);
+HeadsetOrigin lovrHeadsetGetOrigin(void);
+bool lovrHeadsetGetOriginPose(HeadsetOrigin origin, float position[3], float orientation[4]);
+bool lovrHeadsetGetWorldKey(uint8_t id[16]);
 bool lovrHeadsetStart(void);
 void lovrHeadsetStop(void);
 bool lovrHeadsetIsActive(void);
 bool lovrHeadsetIsVisible(bool* main);
+bool lovrHeadsetIsFullscreen(void);
+void lovrHeadsetSetFullscreen(bool fullscreen);
 bool lovrHeadsetIsFocused(void);
 bool lovrHeadsetIsMounted(void);
 bool lovrHeadsetPollEvents(void);
@@ -172,9 +197,10 @@ void lovrHeadsetGetDisplayDimensions(uint32_t* width, uint32_t* height);
 float* lovrHeadsetGetRefreshRates(uint32_t* count);
 float lovrHeadsetGetRefreshRate(void);
 bool lovrHeadsetSetRefreshRate(float refreshRate);
-void lovrHeadsetGetFoveation(FoveationLevel* level, bool* dynamic, bool* eyeTracked);
-bool lovrHeadsetSetFoveation(FoveationLevel level, bool dynamic, bool eyeTracked);
+void lovrHeadsetGetFoveation(FoveationLevel* level, bool* dynamic, FoveationMode* mode);
+bool lovrHeadsetSetFoveation(FoveationLevel level, bool dynamic, FoveationMode mode);
 const float* lovrHeadsetGetFoveationOffsets(void);
+bool lovrHeadsetGetMask(struct Mesh** mesh);
 bool lovrHeadsetIsHDR(void);
 bool lovrHeadsetIsPassthroughSupported(PassthroughMode mode);
 PassthroughMode lovrHeadsetGetPassthrough(void);
@@ -184,6 +210,7 @@ bool lovrHeadsetGetViewPose(uint32_t view, float* position, float* orientation);
 bool lovrHeadsetGetViewAngles(uint32_t view, float* left, float* right, float* up, float* down);
 void lovrHeadsetGetClipDistance(float* clipNear, float* clipFar);
 void lovrHeadsetSetClipDistance(float clipNear, float clipFar);
+bool lovrHeadsetGetWindowDimensions(float* width, float* height, float* depth);
 void lovrHeadsetGetBoundsDimensions(float* width, float* depth);
 bool lovrHeadsetGetPose(Device device, float* position, float* orientation);
 bool lovrHeadsetGetVelocity(Device device, float* velocity, float* angularVelocity);
@@ -202,6 +229,8 @@ struct Texture* lovrHeadsetSetBackground(uint32_t width, uint32_t height, uint32
 Layer** lovrHeadsetGetLayers(uint32_t* count, bool* main);
 bool lovrHeadsetSetLayers(Layer** layers, uint32_t count, bool main);
 bool lovrHeadsetGetTexture(struct Texture** texture);
+bool lovrHeadsetGetDepthTexture(struct Texture** texture);
+bool lovrHeadsetGetFoveationTexture(struct Texture** texture);
 bool lovrHeadsetGetPass(struct Pass** pass);
 bool lovrHeadsetSubmit(void);
 void lovrHeadsetSetPose(Device device, float* position, float* orientation);

@@ -19,6 +19,7 @@ typedef enum {
   EVENT_FOCUS,
   EVENT_MOUNT,
   EVENT_RECENTER,
+  EVENT_RELOCATE,
   EVENT_MODELSCHANGED,
   EVENT_RESIZE,
   EVENT_KEYPRESSED,
@@ -61,8 +62,10 @@ typedef struct {
 } MountEvent;
 
 typedef struct {
-  uint32_t width;
-  uint32_t height;
+  float width;
+  float height;
+  float depth;
+  DisplayType display;
 } ResizeEvent;
 
 typedef struct {

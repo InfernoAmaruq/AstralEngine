@@ -53,7 +53,15 @@ var headset = {
     // TODO
   },
 
-  lovrHeadsetIsSeated() {
+  lovrHeadsetGetOrigin() {
+    return 1;
+  },
+
+  lovrHeadsetGetOriginPose(origin, position, orientation) {
+    return false;
+  },
+
+  lovrHeadsetGetWorldKey(id) {
     return false;
   },
 
@@ -81,6 +89,14 @@ var headset = {
 
   lovrHeadsetIsVisible(main) {
     return false;
+  },
+
+  lovrHeadsetIsFullscreen() {
+    return true;
+  },
+
+  lovrHeadsetSetFullscreen(fullscreen) {
+    //
   },
 
   lovrHeadsetIsFocused() {
@@ -117,16 +133,21 @@ var headset = {
     return false;
   },
 
-  lovrHeadsetGetFoveation(level, dynamic, eyeTracked) {
+  lovrHeadsetGetFoveation(level, dynamic, mode) {
     return false;
   },
 
-  lovrHeadsetSetFoveation(level, dynamic, eyeTracked) {
+  lovrHeadsetSetFoveation(level, dynamic, mode) {
     return false;
   },
 
   lovrHeadsetGetFoveationOffsets() {
     return 0;
+  },
+
+  lovrHeadsetGetMask(mesh) {
+    HEAPU32[mesh >> 2] = 0;
+    return true;
   },
 
   lovrHeadsetIsHDR() {
@@ -178,6 +199,12 @@ var headset = {
   lovrHeadsetSetClipDistance(near, far) {
     state.clipNear = near;
     state.clipFar = far;
+  },
+
+  lovrHeadsetGetWindowDimensions(width, height, depth) {
+    HEAPF32[width >> 2] = 0;
+    HEAPF32[height >> 2] = 0;
+    HEAPF32[depth >> 2] = 0;
   },
 
   lovrHeadsetGetBoundsDimensions(width, height) {
@@ -308,6 +335,11 @@ var headset = {
     return true;
   },
 
+  lovrHeadsetGetFoveationTexture(texture) {
+    HEAPU32[texture >> 2] = 0;
+    return true;
+  },
+
   $mat4_fromPoseInverse(m, position, orientation) {
     const x = -orientation[0], y = -orientation[1], z = -orientation[2], w = orientation[3];
     const m00 = 1 - 2 * y * y - 2 * z * z;
@@ -369,8 +401,8 @@ var headset = {
     }
 
     const stack = stackSave();
-    const canvas = stackAlloc(96);
-    HEAPU32.fill(0, canvas >> 2, (canvas + 96) >> 2);
+    const canvas = stackAlloc(56);
+    HEAPU32.fill(0, canvas >> 2, (canvas + 56) >> 2);
     HEAPU32[(canvas >> 2) + 0] = state.texture; // canvas.color[0].texture = state.texture
     HEAPU32[(canvas >> 2) + 12] = state.depthFormat; // canvas.depthFormat = state.depthFormat
     HEAPU32[(canvas >> 2) + 13] = 4; // canvas.samples = 4

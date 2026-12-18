@@ -46,6 +46,7 @@ function lovr.errhand(message)
   end
 
   local function scrollSource(value)
+    if not stack[level].lines then return end
     local limit = math.max(#stack[level].lines * textSize - (layout.source.h - 2 * padding), 0)
     sourceScroll = clamp(value, 0, limit)
   end
@@ -76,19 +77,20 @@ function lovr.errhand(message)
         depth = depth
       }
 
-      row.contents = type(row.value) == 'string' and string.format("'%s'", row.value) or tostring(row.value)
-      row.contents = row.contents:gsub('\n', '\\n')
+      row.rawcontents = tostring(value)
+      row.contents = (type(value) == 'string' and string.format("'%s'", value) or row.rawcontents):gsub('\n', '\\n')
 
-      if #row.contents > 10000 then
-        row.contents = row.contents:sub(1, 10000) .. '...'
+      if #row.contents > 1000 then
+        row.contents = row.contents:sub(1, 1000) .. '...'
       end
+
+      row.expandable = type(value) == 'table' or row.rawcontents:match('\n')
+      row.id = row.expandable and (id .. string.format('%s:%p', name, value))
 
       table.insert(frame.rows, row)
 
-      if type(value) == 'table' then
-        row.id = id .. string.format('%p:%s', name, value)
-
-        if frame.expanded[row.id] then
+      if frame.expanded[row.id] then
+        if type(value) == 'table' then
           if next(value) then
             for k, v in pairs(value) do
               halp(tostring(k), v, row, row.id, depth + 1)
@@ -97,7 +99,20 @@ function lovr.errhand(message)
             table.insert(frame.rows, {
               name = '',
               value = nil,
+              rawcontents = '<empty>',
               contents = '<empty>',
+              parent = row,
+              index = #frame.rows + 1,
+              depth = depth + 1
+            })
+          end
+        else
+          for line in row.rawcontents:gmatch('[^\n]+') do
+            table.insert(frame.rows, {
+              name = '',
+              value = line,
+              rawcontents = line,
+              contents = #line > 1000 and (line:sub(1, 1000) .. '...') or line,
               parent = row,
               index = #frame.rows + 1,
               depth = depth + 1
@@ -159,8 +174,11 @@ function lovr.errhand(message)
       h = height - padding - rowY
     }
 
-    scrollSource(sourceScroll)
-    ensureVariableVisible()
+    if frame then
+      scrollSource(sourceScroll)
+      ensureVariableVisible()
+    end
+
     dirty = true
   end
 
@@ -207,7 +225,7 @@ function lovr.errhand(message)
   local function right()
     if panel == 3 then
       local row = frame.rows[frame.rowIndex]
-      if row and type(row.value) == 'table' then
+      if row and row.expandable then
         frame.expanded[row.id] = true
         buildVariableTable(frame)
         ensureVariableVisible()
@@ -442,14 +460,6 @@ function lovr.errhand(message)
     })
   end
 
-  local index = 1
-
-  while index < #stack and stack[index].what == 'C' or (stack[index].short_src and stack[index].short_src:match('^%[vector%]')) do
-    index = index + 1
-  end
-
-  setLevel(index)
-
   if lovr.audio then lovr.audio.stop() end
 
   lovr.system.setKeyRepeat(true)
@@ -471,6 +481,14 @@ function lovr.errhand(message)
   end
 
   relayout()
+
+  local index = 1
+
+  while index < #stack and (stack[index].what == 'C' or (stack[index].short_src and stack[index].short_src:match('^%[vector%]'))) do
+    index = index + 1
+  end
+
+  setLevel(index)
 
   return function()
     lovr.timer.step()
@@ -545,7 +563,7 @@ function lovr.errhand(message)
           if index >= 1 and index <= #frame.rows then
             local row = frame.rows[index]
             frame.rowIndex = index
-            if type(row.value) == 'table' then
+            if row.expandable then
               frame.expanded[row.id] = not frame.expanded[row.id]
               buildVariableTable(frame)
               ensureVariableVisible()

@@ -444,7 +444,8 @@ enum {
   NEEDS_VIEW_CULL = (1 << 5)
 };
 
-typedef struct {
+typedef struct Allocator {
+  struct Allocator* next;
   char* memory;
   size_t cursor;
   size_t limit;
@@ -582,7 +583,7 @@ typedef struct PipelineJob {
 struct Pass {
   atomic_uint ref;
   uint32_t flags;
-  Allocator allocator;
+  Allocator* allocator;
   BufferAllocator buffers;
   CachedShape geocache[16];
   AccessBlock* access[2];
@@ -673,7 +674,7 @@ static struct {
 
 // Helpers
 
-static void initAllocator(Allocator* allocator);
+static void initAllocator(Allocator* allocator, size_t size);
 static void* allocate(Allocator* allocator, size_t size);
 static size_t stackPush(Allocator* allocator);
 static void stackPop(Allocator* allocator, size_t stack);
@@ -685,7 +686,7 @@ static void pollReadbacks(void);
 static Layout* getLayout(gpu_slot* slots, uint32_t count);
 static gpu_bundle* getBundle(Layout* layout, gpu_binding* bindings, uint32_t count);
 static bool getBundles(Layout* layout, gpu_bundle** bundles, uint32_t count);
-static gpu_texture* createTemporaryTexture(const TextureInfo* info, TextureFormat format, bool srgb, bool foveationOffset, uint32_t samples);
+static gpu_texture* createTemporaryTexture(const TextureInfo* info, TextureFormat format, bool srgb, uint32_t samples);
 static bool isDepthFormat(TextureFormat format);
 static bool supportsSRGB(TextureFormat format);
 static void getBlockSize(TextureFormat format, uint32_t* w, uint32_t* h, uint32_t* size);
@@ -702,7 +703,6 @@ static bool syncResource(Access* access, gpu_barrier* barrier);
 static gpu_barrier syncStream(Sync* sync, gpu_phase phase, gpu_cache cache);
 static void updateModelTransforms(Model* model, uint32_t nodeIndex, float* parent);
 static bool checkShaderFeatures(uint32_t* features, uint32_t count);
-static void onResize(uint32_t width, uint32_t height);
 static void onMessage(void* context, const char* message);
 
 // Entry
@@ -729,7 +729,7 @@ static int selectGPUCallback(gpu_device_info* gd, uint32_t count, void* f, void*
 }
 
 bool lovrGraphicsInit(GraphicsConfig* config) {
-  initAllocator(&thread.stack);
+  initAllocator(&thread.stack, 1 << 26);
 
   if (!lovrModuleAcquire(&ref)) {
     return true;
@@ -983,6 +983,10 @@ void lovrGraphicsDestroy(void) {
   // with module-level refcounting in the future.
   lovrHeadsetStop();
 #endif
+  while (atomic_load(&state.textureUploads) > 0 || atomic_load(&state.glyphJobs) > 0) {
+    job_spin();
+  }
+  lovrFree(atomic_load(&state.textureUploadError));
   while (state.readbacks) {
     Readback* next = state.readbacks->next;
     lovrRelease(state.readbacks, lovrReadbackDestroy);
@@ -1051,6 +1055,10 @@ bool lovrGraphicsIsInitialized(void) {
   return state.initialized;
 }
 
+void lovrGraphicsResize(void) {
+  state.resized = true;
+}
+
 static void lovrGraphicsToGraphicsDevice(GraphicsDevice* target, gpu_device_info* device){
   target->deviceId = device->deviceId;
   target->vendorId = device->vendorId;
@@ -1058,14 +1066,6 @@ static void lovrGraphicsToGraphicsDevice(GraphicsDevice* target, gpu_device_info
   target->renderer = device->renderer;
   target->subgroupSize = device->subgroupSize;
   target->discrete = device->discrete;
-}
-
-void lovrGraphicsInitWorker(void) {
-  initAllocator(&thread.stack);
-}
-
-void lovrGraphicsDestroyWorker(void) {
-  lovrFree(thread.stack.memory);
 }
 
 void lovrGraphicsGetDevice(GraphicsDevice* device) {
@@ -1323,7 +1323,7 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
 
     if (!job) {
       // If we couldn't find a pipeline to use, compile a new one
-      job = allocate(&pass->allocator, sizeof(PipelineJob));
+      job = allocate(&thread.stack, sizeof(PipelineJob));
       job->shader = draw->shader;
       job->hash = hash;
       job->info = draw->pipelineInfo;
@@ -1714,15 +1714,17 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
   uint32_t offsetCount = 0;
 
 #ifndef LOVR_DISABLE_HEADSET
-  const float* offsets = canvas->foveationOffset ? lovrHeadsetGetFoveationOffsets() : NULL;
+  const float* offsets = canvas->foveation ? lovrHeadsetGetFoveationOffsets() : NULL;
 
   if (offsets) {
+    float sx = (float) pass->target.area[2] / pass->width;
+    float sy = (float) pass->target.area[3] / pass->height;
     int32_t ax = (int32_t) state.limits.foveationOffsetAlign[0];
     int32_t ay = (int32_t) state.limits.foveationOffsetAlign[1];
-    ioffsets[0] = (int32_t) roundf(offsets[0] * pass->width * .5f / ax) * ax;
-    ioffsets[1] = (int32_t) roundf(offsets[1] * pass->height * .5f / ay) * ay;
-    ioffsets[2] = (int32_t) roundf(offsets[2] * pass->width * .5f / ax) * ax;
-    ioffsets[3] = (int32_t) roundf(offsets[3] * pass->height * .5f / ay) * ay;
+    ioffsets[0] = (int32_t) roundf((-1.f + sx + offsets[0] * sx) * (pass->width * .5f) / ax) * ax;
+    ioffsets[1] = (int32_t) roundf((-1.f + sy + offsets[1] * sy) * (pass->height * .5f) / ay) * ay;
+    ioffsets[2] = (int32_t) roundf((-1.f + sx + offsets[2] * sx) * (pass->width * .5f) / ax) * ax;
+    ioffsets[3] = (int32_t) roundf((-1.f + sy + offsets[3] * sy) * (pass->height * .5f) / ay) * ay;
     offsetCount = 2;
   }
 #endif
@@ -1751,7 +1753,7 @@ static bool recordRenderPass(Pass* pass, gpu_stream* stream, gpu_timestamp_write
   }
 
   Texture* texture = canvas->depth.texture ? canvas->depth.texture : canvas->depth.resolve;
-  if (texture && texture->info.mipmaps > 1) {
+  if (texture && texture->info.mipmaps > 1 && !canvas->readonlyDepth) {
     gpu_sync(stream, &(gpu_barrier) {
       .prev = GPU_PHASE_DEPTH_EARLY | GPU_PHASE_DEPTH_LATE,
       .next = GPU_PHASE_BLIT,
@@ -2565,8 +2567,6 @@ bool lovrGraphicsGetWindowTexture(Texture** texture) {
 
     state.window->info.format = gpu_surface_get_format();
 
-    os_on_resize(onResize);
-
     state.depthFormat = state.config.stencil ? FORMAT_D32FS8 : FORMAT_D32F;
     if (!lovrGraphicsGetFormatSupport(state.depthFormat, TEXTURE_FEATURE_RENDER)) {
       state.depthFormat = state.config.stencil ? FORMAT_D24S8 : FORMAT_D24;
@@ -2609,9 +2609,11 @@ static void lovrTextureUpload(void* arg) {
   uint32_t layerSizes[16];
   uint32_t levelCount = lovrImageGetLevelCount(info->images[0]);
 
-  size_t stack = stackPush(&thread.stack);
-
-  void** data = allocate(&thread.stack, levelCount * info->layers * sizeof(void*));
+  void* stack[32];
+  void** data = stack;
+  if (levelCount * info->layers > COUNTOF(stack)) {
+    data = lovrMalloc(levelCount * info->layers * sizeof(void*));
+  }
 
   for (uint32_t level = 0; level < levelCount; level++) {
     void** layers = &data[level * info->layers];
@@ -2645,8 +2647,7 @@ static void lovrTextureUpload(void* arg) {
   }
   lovrFree(texture->info.images);
   lovrRelease(texture, lovrTextureDestroy);
-
-  stackPop(&thread.stack, stack);
+  if (data != stack) lovrFree(data);
 }
 
 Texture* lovrTextureCreate(const TextureInfo* info) {
@@ -3289,6 +3290,15 @@ static glsl_include_result_t* includer(void* cb, const char* path, const char* i
   if (!strcmp(path, includer)) {
     return NULL;
   }
+
+  if (!strcmp(path, "pbr.glsl")) {
+    glsl_include_result_t* result = allocate(&thread.stack, sizeof(*result));
+    result->header_name = path;
+    result->header_data = (const char*) etc_shaders_pbr_glsl;
+    result->header_length = etc_shaders_pbr_glsl_len;
+    return result;
+  }
+
   glsl_include_result_t* result = allocate(&thread.stack, sizeof(*result));
   result->header_name = path;
   result->header_data = ((ShaderIncluder*) cb)(path, &result->header_length);
@@ -6966,56 +6976,20 @@ bool lovrReadbackGetTimestamps(Readback* readback, Pass*** passes, Timing** timi
 // Pass
 
 static void* lovrPassAllocate(Pass* pass, size_t size) {
-  return allocate(&pass->allocator, size);
+  if (pass->allocator->cursor + size + 8 > pass->allocator->limit) {
+    Allocator* allocator = lovrMalloc(sizeof(Allocator));
+    allocator->next = pass->allocator;
+    allocator->limit = pass->allocator->limit * 2;
+    allocator->memory = lovrMalloc(allocator->limit);
+    allocator->cursor = 0;
+    pass->allocator = allocator;
+  }
+
+  return allocate(pass->allocator, size);
 }
 
 static BufferView lovrPassGetBuffer(Pass* pass, uint32_t size, size_t align) {
   return allocateBuffer(&pass->buffers, GPU_BUFFER_STREAM, size, align);
-}
-
-static void lovrPassRelease(Pass* pass) {
-  // Chain all of the full buffers onto the end of the freelist, since they are now unreferenced
-  if (pass->buffers.current && pass->buffers.current->next) {
-    recycleBlocks(&pass->buffers, pass->buffers.current->next);
-    pass->buffers.current->next = NULL;
-  }
-
-  if (pass->pipeline) {
-    for (uint32_t i = 0; i <= pass->pipelineIndex; i++) {
-      lovrRelease(pass->pipeline->material, lovrMaterialDestroy);
-      lovrRelease(pass->pipeline->shader, lovrShaderDestroy);
-      lovrRelease(pass->pipeline->font, lovrFontDestroy);
-      pass->pipeline--;
-    }
-
-    pass->pipelineIndex = 0;
-  }
-
-  lovrRelease(pass->sampler, lovrSamplerDestroy);
-
-  for (uint32_t i = 0; i < pass->computeCount; i++) {
-    lovrRelease(pass->computes[i].shader, lovrShaderDestroy);
-  }
-
-  for (uint32_t i = 0; i < pass->drawCount; i++) {
-    Draw* draw = &pass->draws[i];
-    lovrRelease(draw->shader, lovrShaderDestroy);
-    lovrRelease(draw->material, lovrMaterialDestroy);
-  }
-
-  for (uint32_t i = 0; i < COUNTOF(pass->access); i++) {
-    for (AccessBlock* block = pass->access[i]; block != NULL; block = block->next) {
-      for (uint32_t j = 0; j < block->count; j++) {
-        if (block->textureMask & (1ull << j)) {
-          lovrRelease(block->list[j].object, lovrTextureDestroy);
-        } else if (block->raytracerMask & (1ull << j)) {
-          lovrRelease(block->list[j].object, lovrRaytracerDestroy);
-        } else {
-          lovrRelease(block->list[j].object, lovrBufferDestroy);
-        }
-      }
-    }
-  }
 }
 
 bool lovrGraphicsGetWindowPass(Pass** pass) {
@@ -7064,7 +7038,8 @@ Pass* lovrPassCreate(const char* label) {
   Pass* pass = lovrCalloc(sizeof(Pass));
   pass->ref = 1;
 
-  initAllocator(&pass->allocator);
+  pass->allocator = lovrMalloc(sizeof(Allocator));
+  initAllocator(pass->allocator, 1 << 14);
 
   if (label) {
     size_t size = strlen(label) + 1;
@@ -7086,15 +7061,66 @@ void lovrPassDestroy(void* ref) {
     lovrFree(pass->tally.gpu);
   }
   destroyBuffers(&pass->buffers);
-  lovrFree(pass->allocator.memory);
+  lovrFree(pass->allocator->memory);
+  lovrFree(pass->allocator);
   lovrFree(pass->label);
   lovrFree(pass);
 }
 
 void lovrPassReset(Pass* pass) {
-  lovrPassRelease(pass);
+  // Free unused allocators, now that their memory is unused
+  while (pass->allocator->next) {
+    Allocator* allocator = pass->allocator->next;
+    pass->allocator->next = allocator->next;
+    lovrFree(allocator->memory);
+    lovrFree(allocator);
+  }
 
-  pass->allocator.cursor = 0;
+  pass->allocator->cursor = 0;
+
+  // Chain all of the full buffers onto the end of the freelist, since they are now unreferenced
+  if (pass->buffers.current && pass->buffers.current->next) {
+    recycleBlocks(&pass->buffers, pass->buffers.current->next);
+    pass->buffers.current->next = NULL;
+  }
+
+  if (pass->pipeline) {
+    for (uint32_t i = 0; i <= pass->pipelineIndex; i++) {
+      lovrRelease(pass->pipeline->material, lovrMaterialDestroy);
+      lovrRelease(pass->pipeline->shader, lovrShaderDestroy);
+      lovrRelease(pass->pipeline->font, lovrFontDestroy);
+      pass->pipeline--;
+    }
+
+    pass->pipelineIndex = 0;
+  }
+
+  lovrRelease(pass->sampler, lovrSamplerDestroy);
+
+  for (uint32_t i = 0; i < pass->computeCount; i++) {
+    lovrRelease(pass->computes[i].shader, lovrShaderDestroy);
+  }
+
+  for (uint32_t i = 0; i < pass->drawCount; i++) {
+    Draw* draw = &pass->draws[i];
+    lovrRelease(draw->shader, lovrShaderDestroy);
+    lovrRelease(draw->material, lovrMaterialDestroy);
+  }
+
+  for (uint32_t i = 0; i < COUNTOF(pass->access); i++) {
+    for (AccessBlock* block = pass->access[i]; block != NULL; block = block->next) {
+      for (uint32_t j = 0; j < block->count; j++) {
+        if (block->textureMask & (1ull << j)) {
+          lovrRelease(block->list[j].object, lovrTextureDestroy);
+        } else if (block->raytracerMask & (1ull << j)) {
+          lovrRelease(block->list[j].object, lovrRaytracerDestroy);
+        } else {
+          lovrRelease(block->list[j].object, lovrBufferDestroy);
+        }
+      }
+    }
+  }
+
   pass->access[ACCESS_RENDER] = NULL;
   pass->access[ACCESS_COMPUTE] = NULL;
   pass->flags = DIRTY_BINDINGS;
@@ -7161,8 +7187,10 @@ void lovrPassReset(Pass* pass) {
     }
   }
 
-  lovrPassSetViewport(pass, (float[6]) { 0.f, 0.f, (float) pass->width, (float) pass->height, 0.f, 1.f });
-  lovrPassSetScissor(pass, (uint32_t[4]) { 0, 0, pass->width, pass->height });
+  if (pass->width > 0 && pass->height > 0) {
+    lovrPassSetViewport(pass, (float[6]) { 0.f, 0.f, (float) pass->width, (float) pass->height, 0.f, 1.f });
+    lovrPassSetScissor(pass, (uint32_t[4]) { 0, 0, pass->width, pass->height });
+  }
 
   pass->sampler = NULL;
 }
@@ -7170,8 +7198,12 @@ void lovrPassReset(Pass* pass) {
 const PassStats* lovrPassGetStats(Pass* pass) {
   pass->stats.draws = pass->drawCount;
   pass->stats.computes = pass->computeCount;
-  pass->stats.cpuMemoryReserved = pass->allocator.cursor;
-  pass->stats.cpuMemoryUsed = pass->allocator.cursor;
+  pass->stats.cpuMemoryReserved = sizeof(Pass);
+  pass->stats.cpuMemoryUsed = sizeof(Pass);
+  for (Allocator* allocator = pass->allocator; allocator; allocator = allocator->next) {
+    pass->stats.cpuMemoryReserved += pass->allocator->limit;
+    pass->stats.cpuMemoryUsed += pass->allocator->cursor;
+  }
   return &pass->stats;
 }
 
@@ -7280,6 +7312,8 @@ bool lovrPassSetCanvas(Pass* pass, Canvas* canvas) {
     lovrCheck(state.features.formats[canvas->depthFormat][0] & GPU_FEATURE_RENDER, "Canvas depth format is not supported by this GPU");
   }
 
+  lovrCheck(!canvas->foveation || canvas->foveation->info.usage & TEXTURE_FOVEATION, "Foveation texture must have 'foveation' usage");
+
   // Create temporary textures, trying to reuse existing ones when possible
 
   gpu_texture* tempColorTextures[4] = { 0 };
@@ -7290,7 +7324,6 @@ bool lovrPassSetCanvas(Pass* pass, Canvas* canvas) {
   compatible &= pass->height == texture->height;
   compatible &= pass->views == texture->layers;
   compatible &= pass->canvas.samples == samples;
-  compatible &= pass->canvas.foveationOffset == canvas->foveationOffset;
 
   for (uint32_t i = 0; i < 4 && color[i].texture; i++) {
     const TextureInfo* self = &color[i].texture->info;
@@ -7310,7 +7343,7 @@ bool lovrPassSetCanvas(Pass* pass, Canvas* canvas) {
     }
 
     // Otherwise, make a new temporary texture
-    tempColorTextures[i] = createTemporaryTexture(texture, self->format, self->srgb, canvas->foveationOffset, samples);
+    tempColorTextures[i] = createTemporaryTexture(texture, self->format, self->srgb, samples);
 
     if (!tempColorTextures[i]) {
       for (uint32_t j = 0; j < i; j++) {
@@ -7334,7 +7367,7 @@ bool lovrPassSetCanvas(Pass* pass, Canvas* canvas) {
     if (compatible && ((other && other->samples == 1 && other->format == format) || pass->canvas.depthFormat == format)) {
       tempDepthTexture = target->depth.texture;
     } else {
-      tempDepthTexture = createTemporaryTexture(texture, format, false, canvas->foveationOffset, samples);
+      tempDepthTexture = createTemporaryTexture(texture, format, false, samples);
 
       if (!tempDepthTexture) {
         for (uint32_t i = 0; i < 4; i++) {
@@ -8601,16 +8634,17 @@ bool lovrPassPlane(Pass* pass, float* transform, DrawStyle style, uint32_t cols,
   return true;
 }
 
-bool lovrPassRoundrect(Pass* pass, float* transform, float r, uint32_t segments) {
+bool lovrPassRoundrect(Pass* pass, float* transform, float radius[4], uint32_t segments) {
   bool thicc = vec3_length(transform + 8) > 0.f;
   float w = vec3_length(transform + 0);
   float h = vec3_length(transform + 4);
-  r = MIN(MIN(r, w / 2.f), h / 2.f);
-  float rx = MIN(r / w, .5f);
-  float ry = MIN(r / h, .5f);
+  float rmax = MIN(w, h) / 2.f;
+  float r[4] = { CLAMP(radius[0], 0.f, rmax), CLAMP(radius[1], 0.f, rmax), CLAMP(radius[2], 0.f, rmax), CLAMP(radius[3], 0.f, rmax) };
+  float rx[4] = { r[0] / w, r[1] / w, r[2] / w, r[3] / w };
+  float ry[4] = { r[0] / h, r[1] / h, r[2] / h, r[3] / h };
   uint32_t n = segments + 1;
 
-  if (!thicc && (r <= 0.f || w == 0.f || h == 0.f)) {
+  if (!thicc && r[0] + r[1] + r[2] + r[3] <= 0.f) {
     return lovrPassPlane(pass, transform, STYLE_FILL, 1, 1, 1);
   }
 
@@ -8647,8 +8681,8 @@ bool lovrPassRoundrect(Pass* pass, float* transform, float r, uint32_t segments)
 
   float angle = 0.f;
   float step = (float) M_PI / 2.f / segments;
-  float x = .5f - rx;
-  float y = .5f - ry;
+  float x[4] = { .5f - rx[0], .5f - rx[1], .5f - rx[2], .5f - rx[3] };
+  float y[4] = { .5f - ry[0], .5f - ry[1], .5f - ry[2], .5f - ry[3] };
   float z = .5f;
   float nz = 1.f;
 
@@ -8658,26 +8692,26 @@ bool lovrPassRoundrect(Pass* pass, float* transform, float r, uint32_t segments)
       float c = cosf(angle);
       float s = sinf(angle);
 
-      vertices[n * 0 + i] = (ShapeVertex) { {  x + c * rx,  y + s * ry, z }, { 0.f, 0.f, nz }, { .5f + x + c * rx, .5f - y - s * ry } };
-      vertices[n * 1 + i] = (ShapeVertex) { { -x - s * rx,  y + c * ry, z }, { 0.f, 0.f, nz }, { .5f - x - s * rx, .5f - y - c * ry } };
-      vertices[n * 2 + i] = (ShapeVertex) { { -x - c * rx, -y - s * ry, z }, { 0.f, 0.f, nz }, { .5f - x - c * rx, .5f + y + s * ry } };
-      vertices[n * 3 + i] = (ShapeVertex) { {  x + s * rx, -y - c * ry, z }, { 0.f, 0.f, nz }, { .5f + x + s * rx, .5f + y + c * ry } };
+      vertices[n * 0 + i] = (ShapeVertex) { {  x[1] + c * rx[1],  y[1] + s * ry[1], z }, { 0.f, 0.f, nz }, { .5f + x[1] + c * rx[1], .5f - y[1] - s * ry[1] } };
+      vertices[n * 1 + i] = (ShapeVertex) { { -x[0] - s * rx[0],  y[0] + c * ry[0], z }, { 0.f, 0.f, nz }, { .5f - x[0] - s * rx[0], .5f - y[0] - c * ry[0] } };
+      vertices[n * 2 + i] = (ShapeVertex) { { -x[3] - c * rx[3], -y[3] - s * ry[3], z }, { 0.f, 0.f, nz }, { .5f - x[3] - c * rx[3], .5f + y[3] + s * ry[3] } };
+      vertices[n * 3 + i] = (ShapeVertex) { {  x[2] + s * rx[2], -y[2] - c * ry[2], z }, { 0.f, 0.f, nz }, { .5f + x[2] + s * rx[2], .5f + y[2] + c * ry[2] } };
 
       if (thicc) {
-        vertices[n * 8  + i] = (ShapeVertex) { {  x + c * rx,  y + s * ry, z }, { c, s, 0.f }, { .5f + x + c * rx, .5f - y - s * ry } };
-        vertices[n * 9  + i] = (ShapeVertex) { { -x - s * rx,  y + c * ry, z }, { c, s, 0.f }, { .5f - x - s * rx, .5f - y - c * ry } };
-        vertices[n * 10 + i] = (ShapeVertex) { { -x - c * rx, -y - s * ry, z }, { c, s, 0.f }, { .5f - x - c * rx, .5f + y + s * ry } };
-        vertices[n * 11 + i] = (ShapeVertex) { {  x + s * rx, -y - c * ry, z }, { c, s, 0.f }, { .5f + x + s * rx, .5f + y + c * ry } };
+        vertices[n * 8  + i] = (ShapeVertex) { {  x[1] + c * rx[1],  y[1] + s * ry[1], z }, {  c,  s, 0.f }, { .5f + x[1] + c * rx[1], .5f - y[1] - s * ry[1] } };
+        vertices[n * 9  + i] = (ShapeVertex) { { -x[0] - s * rx[0],  y[0] + c * ry[0], z }, { -s,  c, 0.f }, { .5f - x[0] - s * rx[0], .5f - y[0] - c * ry[0] } };
+        vertices[n * 10 + i] = (ShapeVertex) { { -x[3] - c * rx[3], -y[3] - s * ry[3], z }, { -c, -s, 0.f }, { .5f - x[3] - c * rx[3], .5f + y[3] + s * ry[3] } };
+        vertices[n * 11 + i] = (ShapeVertex) { {  x[2] + s * rx[2], -y[2] - c * ry[2], z }, {  s, -c, 0.f }, { .5f + x[2] + s * rx[2], .5f + y[2] + c * ry[2] } };
       }
     }
 
     vertices += 4 * n;
 
     // 4 extra corner vertices per-side, used for the triangle fans and 9-slice quads
-    *corner++ = (ShapeVertex) { {  x,  y, z }, { 0.f, 0.f, nz }, { .5f + x, .5f - y } };
-    *corner++ = (ShapeVertex) { { -x,  y, z }, { 0.f, 0.f, nz }, { .5f - x, .5f - y } };
-    *corner++ = (ShapeVertex) { { -x, -y, z }, { 0.f, 0.f, nz }, { .5f - x, .5f + y } };
-    *corner++ = (ShapeVertex) { {  x, -y, z }, { 0.f, 0.f, nz }, { .5f + x, .5f + y } };
+    *corner++ = (ShapeVertex) { {  x[1],  y[1], z }, { 0.f, 0.f, nz }, { .5f + x[1], .5f - y[1] } };
+    *corner++ = (ShapeVertex) { { -x[0],  y[0], z }, { 0.f, 0.f, nz }, { .5f - x[0], .5f - y[0] } };
+    *corner++ = (ShapeVertex) { { -x[3], -y[3], z }, { 0.f, 0.f, nz }, { .5f - x[3], .5f + y[3] } };
+    *corner++ = (ShapeVertex) { {  x[2], -y[2], z }, { 0.f, 0.f, nz }, { .5f + x[2], .5f + y[2] } };
   }
 
   uint32_t m = segments;
@@ -9907,12 +9941,11 @@ void lovrPassBarrier(Pass* pass) {
 
 // Helpers
 
-static void initAllocator(Allocator* allocator) {
-  if (!allocator->memory) {
-    allocator->cursor = 0;
-    allocator->limit = 1 << 26;
-    allocator->memory = lovrMalloc(allocator->limit);
-  }
+static void initAllocator(Allocator* allocator, size_t size) {
+  allocator->next = NULL;
+  allocator->cursor = 0;
+  allocator->limit = size;
+  allocator->memory = lovrMalloc(size);
 }
 
 static void* allocate(Allocator* allocator, size_t size) {
@@ -10166,12 +10199,11 @@ static bool getBundles(Layout* layout, gpu_bundle** bundles, uint32_t count) {
   return true;
 }
 
-static gpu_texture* createTemporaryTexture(const TextureInfo* parent, TextureFormat format, bool srgb, bool foveationOffset, uint32_t samples) {
+static gpu_texture* createTemporaryTexture(const TextureInfo* parent, TextureFormat format, bool srgb, uint32_t samples) {
   gpu_texture_info info = {
     .type = parent->type == TEXTURE_2D ? GPU_TEXTURE_2D : GPU_TEXTURE_ARRAY,
     .format = (gpu_texture_format) format,
     .srgb = srgb,
-    .foveationOffset = foveationOffset,
     .size = { parent->width, parent->height, parent->layers },
     .mipmaps = 1,
     .samples = samples,
@@ -10574,16 +10606,6 @@ static bool checkShaderFeatures(uint32_t* features, uint32_t count) {
     }
   }
   return true;
-}
-
-static void onResize(uint32_t width, uint32_t height) {
-  lovrEventPush((Event) {
-    .type = EVENT_RESIZE,
-    .data.resize.width = width * os_window_get_pixel_density(),
-    .data.resize.height = height * os_window_get_pixel_density()
-  });
-
-  state.resized = true;
 }
 
 static void onMessage(void* context, const char* message) {

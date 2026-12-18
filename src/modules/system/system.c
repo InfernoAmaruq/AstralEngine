@@ -1,5 +1,6 @@
 #include "system/system.h"
 #include "event/event.h"
+#include "graphics/graphics.h"
 #include "core/os.h"
 #include "util.h"
 #include <stdatomic.h>
@@ -18,6 +19,7 @@ enum {
 };
 
 static struct {
+  PermissionStatus permissions[PERMISSION_COUNT];
   bool keyRepeat;
   uint8_t keyState[OS_KEY_COUNT];
   uint8_t nextKeyState[OS_KEY_COUNT];
@@ -28,106 +30,144 @@ static struct {
   double scrollDelta;
 } state;
 
-static void onKey(os_button_action action, os_key key, uint32_t scancode, bool repeat) {
-  if (repeat && !state.keyRepeat) return;
+static void onEvent(os_event* event) {
+  switch (event->type) {
+    case OS_EVENT_QUIT:
+      lovrEventPush((Event) {
+        .type = EVENT_QUIT,
+        .data.quit.display = DISPLAY_WINDOW
+      });
+      break;
+    case OS_EVENT_VISIBLE:
+      lovrEventPush((Event) {
+        .type = EVENT_VISIBLE,
+        .data.visible.visible = event->visible,
+        .data.visible.display = DISPLAY_WINDOW
+      });
+      break;
+    case OS_EVENT_HOVER:
+      if (event->hovered) {
+        os_get_mouse_position(&state.mouseX, &state.mouseY);
+      }
+      break;
+    case OS_EVENT_FOCUS:
+      lovrEventPush((Event) {
+        .type = EVENT_FOCUS,
+        .data.focus.focused = event->focused,
+        .data.focus.display = DISPLAY_WINDOW
+      });
+      break;
+    case OS_EVENT_RESIZE:
+      lovrEventPush((Event) {
+        .type = EVENT_RESIZE,
+        .data.resize.width = event->width * os_window_get_pixel_density(),
+        .data.resize.height = event->height * os_window_get_pixel_density(),
+        .data.resize.display = DISPLAY_WINDOW
+      });
+#ifndef LOVR_DISABLE_GRAPHICS
+      lovrGraphicsResize();
+#endif
+      break;
+    case OS_EVENT_KEY_DOWN:
+      if (event->repeat && !state.keyRepeat) break;
+      state.nextKeyState[event->key] |= DOWN | PRESSED;
+      lovrEventPush((Event) {
+        .type = EVENT_KEYPRESSED,
+        .data.key.code = event->key,
+        .data.key.scancode = event->scancode,
+        .data.key.repeat = event->repeat
+      });
+      break;
+    case OS_EVENT_KEY_UP:
+      state.nextKeyState[event->key] |= RELEASED;
+      state.nextKeyState[event->key] &= ~DOWN;
+      lovrEventPush((Event) {
+        .type = EVENT_KEYRELEASED,
+        .data.key.code = event->key,
+        .data.key.scancode = event->scancode
+      });
+      break;
+    case OS_EVENT_TEXT:;
+      Event e = { .type = EVENT_TEXTINPUT, .data.text.codepoint = event->codepoint };
+      utf8_encode(event->codepoint, e.data.text.utf8);
+      lovrEventPush(e);
+      break;
+    case OS_EVENT_MOUSE_DOWN:
+      if ((size_t) event->button < COUNTOF(state.mouseState)) {
+        state.nextMouseState[event->button] |= DOWN | PRESSED;
+      }
 
-  if (action == BUTTON_PRESSED) {
-    state.nextKeyState[key] |= DOWN | PRESSED;
-  } else {
-    state.nextKeyState[key] |= RELEASED;
-    state.nextKeyState[key] &= ~DOWN;
+      lovrEventPush((Event) {
+        .type = EVENT_MOUSEPRESSED,
+        .data.mouse.x = state.mouseX,
+        .data.mouse.y = state.mouseY,
+        .data.mouse.button = event->button
+      });
+      break;
+    case OS_EVENT_MOUSE_UP:
+      if ((size_t) event->button < COUNTOF(state.mouseState)) {
+        state.nextMouseState[event->button] |= RELEASED;
+        state.nextMouseState[event->button] &= ~DOWN;
+      }
+
+      lovrEventPush((Event) {
+        .type = EVENT_MOUSERELEASED,
+        .data.mouse.x = state.mouseX,
+        .data.mouse.y = state.mouseY,
+        .data.mouse.button = event->button
+      });
+      break;
+    case OS_EVENT_MOUSE_MOVE:
+      lovrEventPush((Event) {
+        .type = EVENT_MOUSEMOVED,
+        .data.mouse.x = event->x,
+        .data.mouse.y = event->y,
+        .data.mouse.dx = event->x - state.mouseX,
+        .data.mouse.dy = event->y - state.mouseY
+      });
+      state.mouseX = event->x;
+      state.mouseY = event->y;
+      break;
+    case OS_EVENT_MOUSE_SCROLL:
+      state.scrollDelta += event->y;
+      lovrEventPush((Event) {
+        .type = EVENT_MOUSEWHEELMOVED,
+        .data.wheel.x = event->x,
+        .data.wheel.y = event->y,
+      });
+      break;
+    case OS_EVENT_FILE_DROP:
+      lovrEventPush((Event) {
+        .type = EVENT_FILEDROPPED,
+        .data.drop.path = (char*) event->path
+      });
+      break;
+    case OS_EVENT_PERMISSION:
+      state.permissions[event->permission] = event->granted ? PERMISSION_GRANTED : PERMISSION_DENIED;
+      lovrEventPush((Event) {
+        .type = EVENT_PERMISSION,
+        .data.permission.permission = event->permission,
+        .data.permission.granted = event->granted
+      });
+      break;
+#ifdef LOVR_ENABLE_CONTROLLER
+    case OS_EVENT_JOYSTICK_CONNECT:
+      lovrEventPush((Event) {
+        .type = EVENT_CONTROLLER_CHANGED,
+        .data.controllerChanged.jid = event->jid,
+        .data.controllerChanged.state = event->jState
+      });
+      break;
+    case OS_EVENT_JOYSTICK_BUTTON:
+      lovrEventPush((Event) {
+        .type = EVENT_CONTROLLER_BUTTON,
+        .data.controllerButton.jid = event->jid,
+        .data.controllerButton.state = event->jButtonState;
+        .data.controllerButton.button = event->jButton;
+      });
+      break;
+#endif
   }
-
-  lovrEventPush((Event) {
-    .type = action == BUTTON_PRESSED ? EVENT_KEYPRESSED : EVENT_KEYRELEASED,
-    .data.key.code = key,
-    .data.key.scancode = scancode,
-    .data.key.repeat = repeat
-  });
-}
-
-static void onText(uint32_t codepoint) {
-  Event event;
-  event.type = EVENT_TEXTINPUT;
-  event.data.text.codepoint = codepoint;
-  memset(&event.data.text.utf8, 0, sizeof(event.data.text.utf8));
-  utf8_encode(codepoint, event.data.text.utf8);
-  lovrEventPush(event);
-}
-
-static void onMouseButton(int button, bool pressed) {
-  if ((size_t) button < COUNTOF(state.mouseState)) {
-    if (pressed) {
-      state.nextMouseState[button] |= DOWN | PRESSED;
-    } else {
-      state.nextMouseState[button] |= RELEASED;
-      state.nextMouseState[button] &= ~DOWN;
-    }
-  }
-
-  lovrEventPush((Event) {
-    .type = pressed ? EVENT_MOUSEPRESSED : EVENT_MOUSERELEASED,
-    .data.mouse.x = state.mouseX,
-    .data.mouse.y = state.mouseY,
-    .data.mouse.button = button
-  });
-}
-
-static void onMouseMove(double x, double y) {
-  lovrEventPush((Event) {
-    .type = EVENT_MOUSEMOVED,
-    .data.mouse.x = x,
-    .data.mouse.y = y,
-    .data.mouse.dx = x - state.mouseX,
-    .data.mouse.dy = y - state.mouseY
-  });
-
-  state.mouseX = x;
-  state.mouseY = y;
-}
-
-static void onWheelMove(double deltaX, double deltaY) {
-  state.scrollDelta += deltaY;
-  lovrEventPush((Event) {
-    .type = EVENT_MOUSEWHEELMOVED,
-    .data.wheel.x = deltaX,
-    .data.wheel.y = deltaY,
-  });
-}
-
-static void onPermission(os_permission permission, bool granted) {
-  lovrEventPush((Event) {
-    .type = EVENT_PERMISSION,
-    .data.permission.permission = permission,
-    .data.permission.granted = granted
-  });
-}
-
-static void onFileDrop(const char* path) {
-  lovrEventPush((Event) {
-    .type = EVENT_FILEDROPPED,
-    .data.drop.path = (char*) path
-  });
-}
-
-static void onQuit(void) {
-  lovrEventPush((Event) { .type = EVENT_QUIT, .data.quit.display = DISPLAY_WINDOW });
-}
-
-static void onVisible(bool visible) {
-  lovrEventPush((Event) {
-    .type = EVENT_VISIBLE,
-    .data.visible.visible = visible,
-    .data.visible.display = DISPLAY_WINDOW
-  });
-}
-
-static void onFocus(bool focused) {
-  lovrEventPush((Event) {
-    .type = EVENT_FOCUS,
-    .data.focus.focused = focused,
-    .data.focus.display = DISPLAY_WINDOW
-  });
 }
 
 #ifdef LOVR_ENABLE_CONTROLLER
@@ -151,29 +191,20 @@ static void onControllerButton(int jid, int button, bool newState) {
 
 bool lovrSystemInit(void) {
   if (!lovrModuleAcquire(&ref)) return true;
-  os_on_key(onKey);
-  os_on_text(onText);
-  os_on_mouse_button(onMouseButton);
-  os_on_mouse_move(onMouseMove);
-  os_on_mousewheel_move(onWheelMove);
-  os_on_file_drop(onFileDrop);
-  os_on_permission(onPermission);
   os_get_mouse_position(&state.mouseX, &state.mouseY);
 
 #ifdef LOVR_ENABLE_CONTROLLER
-  os_controller_set_callbacks(onControllerButton, onControllerChanged);
+  os_controller_set_callback(onEvent);
 #endif
 
+  os_on_event(onEvent);
   lovrModuleReady(&ref);
   return true;
 }
 
 void lovrSystemDestroy(void) {
   if (!lovrModuleRelease(&ref)) return;
-  os_on_key(NULL);
-  os_on_text(NULL);
-  os_on_file_drop(NULL);
-  os_on_permission(NULL);
+  os_on_event(NULL);
   memset(&state, 0, sizeof(state));
   lovrModuleReset(&ref);
 }
@@ -190,15 +221,28 @@ uint32_t lovrSystemGetCoreCount(void) {
   return os_get_core_count();
 }
 
-void lovrSystemRequestPermission(Permission permission) {
-  os_request_permission((os_permission) permission);
+PermissionStatus lovrSystemGetPermissionStatus(Permission permission) {
+  if (os_has_permission((os_permission) permission)) {
+    return PERMISSION_GRANTED;
+  } else {
+    return state.permissions[permission];
+  }
+}
+
+bool lovrSystemRequestPermission(Permission permission) {
+  if (os_has_permission((os_permission) permission)) {
+    state.permissions[permission] = PERMISSION_GRANTED;
+    return false;
+  } else {
+    state.permissions[permission] = PERMISSION_PENDING;
+    os_request_permission((os_permission) permission);
+    return true;
+  }
 }
 
 bool lovrSystemOpenWindow(os_window_config* window) {
   lovrAssert(os_window_open(window), "Could not open window");
-  os_on_quit(onQuit);
-  os_on_visible(onVisible);
-  os_on_focus(onFocus);
+  os_get_mouse_position(&state.mouseX, &state.mouseY);
   return true;
 }
 

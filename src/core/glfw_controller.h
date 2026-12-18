@@ -9,16 +9,13 @@ static struct {
   GLFWgamepadstate previous;
 } controllerState[GLFW_JOYSTICK_LAST];
 
-static fn_joystick_button* onJoystickButton = NULL;
-static fn_joystick_connection* onJoystickConnection = NULL;
+static fn_event* callback = NULL;
 
 static void glfwJoystickEvent(int jid, int e){
 
     controllerState[jid].active = glfwJoystickIsGamepad(jid);
 
-    if (onJoystickConnection){
-        onJoystickConnection(jid, controllerState[jid].active );
-    }
+    callback( &(os_event) { .type = OS_EVENT_JOYSTICK_CONNECT, .jid = jid, .jState = controllerState[jid].active } );
 }
 
 void os_controller_init(){
@@ -35,7 +32,6 @@ void os_controller_init(){
 }
 
 void os_controller_poll(){
-  if (!onJoystickButton) return;
   for (int i = 0; i < GLFW_JOYSTICK_LAST; i++){
       GLFWgamepadstate* prev = &controllerState[i].previous;
       GLFWgamepadstate* cur = &controllerState[i].current;
@@ -49,15 +45,14 @@ void os_controller_poll(){
       for (int j = 0; j < GLFW_GAMEPAD_BUTTON_LAST; j++){
           if (cur->buttons[j] != prev->buttons[j]){
               // where j IS a GLFW enum but it maps onto our os_gp enums well
-              onJoystickButton(i,j,cur->buttons[j] == GLFW_PRESS);
+              callback( &(os_event){ .jid = i, .jButton = j, .jButtonState = cur->buttons[j] } );
           }
       }
   }
 }
 
-void os_controller_set_callbacks(fn_joystick_button* button, fn_joystick_connection* eve){
-  onJoystickButton = button;
-  onJoystickConnection = eve;
+void os_controller_set_callback(fn_event* event){
+  callback = event;
 }
 
 const char* os_controller_get_name(int jid){

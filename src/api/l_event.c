@@ -19,6 +19,7 @@ StringEntry lovrEventType[] = {
   [EVENT_FOCUS] = ENTRY("focus"),
   [EVENT_MOUNT] = ENTRY("mount"),
   [EVENT_RECENTER] = ENTRY("recenter"),
+  [EVENT_RELOCATE] = ENTRY("relocate"),
   [EVENT_MODELSCHANGED] = ENTRY("modelschanged"),
   [EVENT_RESIZE] = ENTRY("resize"),
   [EVENT_KEYPRESSED] = ENTRY("keypressed"),
@@ -77,12 +78,17 @@ static int nextEvent(lua_State* L) {
     case EVENT_RECENTER:
       return 1;
 
+    case EVENT_RELOCATE:
+      return 1;
+
     case EVENT_MODELSCHANGED:
       return 1;
 
     case EVENT_RESIZE:
-      lua_pushinteger(L, event.data.resize.width);
-      lua_pushinteger(L, event.data.resize.height);
+      lua_pushnumber(L, event.data.resize.width);
+      lua_pushnumber(L, event.data.resize.height);
+      lua_pushnumber(L, event.data.resize.depth);
+      luax_pushenum(L, DisplayType, event.data.resize.display);
       return 3;
 
     case EVENT_KEYPRESSED:

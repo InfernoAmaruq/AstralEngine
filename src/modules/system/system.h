@@ -11,15 +11,27 @@ typedef enum {
 } MouseMode;
 
 typedef enum {
-  PERMISSION_AUDIO_CAPTURE
+  PERMISSION_AUDIO_CAPTURE,
+  PERMISSION_HAND_TRACKING,
+  PERMISSION_EYE_TRACKING,
+  PERMISSION_BODY_TRACKING,
+  PERMISSION_ANCHOR_TRACKING,
+  PERMISSION_COUNT
 } Permission;
+
+typedef enum {
+  PERMISSION_PENDING,
+  PERMISSION_GRANTED,
+  PERMISSION_DENIED
+} PermissionStatus;
 
 bool lovrSystemInit(void);
 void lovrSystemDestroy(void);
 const char* lovrSystemGetOS(void);
 uint32_t lovrSystemGetCoreCount(void);
 void lovrSystemOpenConsole(void);
-void lovrSystemRequestPermission(Permission permission);
+PermissionStatus lovrSystemGetPermissionStatus(Permission permission);
+bool lovrSystemRequestPermission(Permission permission);
 bool lovrSystemOpenWindow(struct os_window_config* config);
 bool lovrSystemIsWindowOpen(void);
 bool lovrSystemIsWindowVisible(void);

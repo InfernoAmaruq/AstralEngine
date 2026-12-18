@@ -36,6 +36,13 @@ dev
 - Add support for the `EXT_texture_astc` glTF extension.
 - Add support for the `KHR_materials_emissive_strength` glTF extension.
 - Add support for glTF models with sparse accessors.
+- Add `lovr.headset.getDepthTexture` and `lovr.headset.getFoveationTexture`.
+- Add `t.headset.origin`, `lovr.headset.getOrigin`, and `lovr.headset.getOriginPose`.
+- Add `lovr.headset.getWorldKey` and `lovr.relocate` event.
+- Add `t.headset.window` and `lovr.headset.getWindowWidth/Height/Depth/Dimensions`.
+- Add `lovr.headset.is/setFullscreen`.
+- Add `lovr.system.hasPermission`.
+- Add `handtracking`, `eyetracking`, `bodytracking`, and `anchortracking` `Permission`s.
 
 ### Change
 
@@ -58,17 +65,19 @@ dev
 - Change `lovr.graphics.newMaterial` to also take a `Texture` or an `Image`.
 - Change `uvShift` and `uvScale` material properties to be named `quad`.
 - Change `ModelData` node accessors to return transforms in global space by default.
-- Change `t.headset.mask` to be `false` by default.
 - Change `lovr.filesystem` methods to work with absolute paths (instead of treating them as virtual paths).
 - Change `lovr.filesystem.getSource` to always return an absolute path.
 - Change `glow`, `alphaCutoff`, and `normalMap` shader flags to be enabled automatically as needed.
 - Change `lovr.quit` and `lovr.event.quit` to take a `DisplayType`.
 - Change `lovr.math.gammaToLinear` and `lovr.math.linearToGamma` to also take vectors.
+- Change `Pass:roundrect` border radius to accept a table for per-corner radii.
+- Change `lovr.system.requestPermission` to be async in tasks.
 
 ### Fix
 
 - Fix issues with `lovr.graphics.compileShader`.
 - Fix crash when drawing skinned models with no skinned vertices.
+- Fix `lovr.mousemoved` to return correct mouse deltas when the mouse enters the window.
 
 ### Deprecate
 
@@ -76,6 +85,8 @@ dev
 - Deprecate `lovr.headset.getDeltaTime` (use `lovr.timer.getDelta`).
 - Deprecate `gpuTime` and `submitTime` fields of `Pass:getStats` (use `lovr.graphics.getTiming`).
 - Deprecate builtin shader flags except for `alphaCutoff`, `normalMap`, and `vertexTangents`.
+- Deprecate `t.headset.seated` and `lovr.headset.isSeated` (use `t.headset.origin` / `lovr.headset.getOrigin`).
+- Deprecate `floor` device (use `lovr.headset.getOriginPose` with `bounds` origin).
 
 ### Remove
 
@@ -86,6 +97,7 @@ dev
 - Remove `World:get/setAngularDamping` (previously deprecated).
 - Remove `World:is/setSleepingAllowed` (previously deprecated).
 - Remove `World:get/setStepCount` (previously deprecated).
+- Remove `t.headset.mask` (use `lovr.headset.getMask`).
 
 v0.19.1 - 2026-11-10
 ---

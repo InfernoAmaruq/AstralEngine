@@ -114,8 +114,7 @@ enum {
 bool lovrGraphicsInit(GraphicsConfig* config);
 void lovrGraphicsDestroy(void);
 bool lovrGraphicsIsInitialized(void);
-void lovrGraphicsInitWorker(void);
-void lovrGraphicsDestroyWorker(void);
+void lovrGraphicsResize(void);
 
 void lovrGraphicsGetDevice(GraphicsDevice* device);
 void lovrGraphicsGetFeatures(GraphicsFeatures* features);
@@ -615,7 +614,6 @@ typedef struct {
   Attachment color[4];
   Attachment depth;
   Texture* foveation;
-  bool foveationOffset;
   bool readonlyDepth;
   uint32_t depthFormat;
   uint32_t samples;
@@ -767,8 +765,8 @@ bool lovrPassPoints(Pass* pass, uint32_t count, float** vertices);
 bool lovrPassLine(Pass* pass, uint32_t count, float** vertices);
 bool lovrPassPolygon(Pass* pass, uint32_t count, float** vertices);
 bool lovrPassPlane(Pass* pass, float* transform, DrawStyle style, uint32_t cols, uint32_t rows, uint32_t inst);
-bool lovrPassRoundrect(Pass* pass, float* transform, float radius, uint32_t segments);
 bool lovrPassBox(Pass* pass, float* transform, DrawStyle style, uint32_t inst);
+bool lovrPassRoundrect(Pass* pass, float* transform, float radius[4], uint32_t segments);
 bool lovrPassCircle(Pass* pass, float* transform, DrawStyle style, float angle1, float angle2, uint32_t segments);
 bool lovrPassSphere(Pass* pass, float* transform, uint32_t segmentsH, uint32_t segmentsV, uint32_t inst);
 bool lovrPassCylinder(Pass* pass, float* transform, bool capped, float angle1, float angle2, uint32_t segments, uint32_t inst);

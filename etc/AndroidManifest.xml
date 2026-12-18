@@ -2,6 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.lovr.app" android:installLocation="auto" android:versionCode="1" android:versionName="1">
   <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00401000" android:required="true"/>
   <uses-feature android:name="android.hardware.vr.headtracking" android:required="false"/>
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+  <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+  <uses-permission android:name="android.permission.INTERNET"/>
 
   <!-- Oculus -->
   <uses-feature android:name="oculus.software.handtracking" android:required="false"/>
@@ -11,22 +15,33 @@
   <uses-permission android:name="com.oculus.permission.HAND_TRACKING"/>
   <uses-permission android:name="com.oculus.permission.TRACKED_KEYBOARD"/>
   <uses-permission android:name="com.oculus.permission.RENDER_MODEL"/>
-  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
-  <uses-permission android:name="android.permission.RECORD_AUDIO"/>
-  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
-  <uses-permission android:name="android.permission.INTERNET"/>
+
+  <!-- Android XR -->
+  <uses-feature android:name="android.software.xr.api.openxr" android:version="0x00010000" android:required="true"/>
+  <uses-feature android:name="android.hardware.xr.input.controller" android:required="false"/>
+  <uses-feature android:name="android.hardware.xr.input.hand_tracking" android:required="false"/>
+  <uses-feature android:name="android.hardware.xr.input.eye_tracking" android:required="false"/>
+  <uses-permission android:name="android.permission.BODY_TRACKING"/>
+  <uses-permission android:name="android.permission.EYE_TRACKING_FINE"/>
+  <uses-permission android:name="android.permission.HAND_TRACKING"/>
+  <uses-permission android:name="android.permission.SCENE_UNDERSTANDING_COARSE"/>
 
   <!-- Magic Leap -->
   <uses-permission android:name="com.magicleap.permission.HAND_TRACKING" />
 
   <!-- Khronos/Generic -->
+  <uses-feature android:name="org.khronos.openxr.detailed_hand_data" android:required="false"/>
   <uses-permission android:name="org.khronos.openxr.permission.OPENXR"/>
   <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM"/>
+  <uses-permission android:name="org.khronos.openxr.permission.ACCESS_DETAILED_HAND_DATA"/>
   <queries>
     <provider android:name="org.khronos.openxr.runtime_broker" android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker"/>
   </queries>
 
   <application android:allowBackup="false" android:label="LÖVR" android:icon="@drawable/ic_launcher" android:extractNativeLibs="false" android:debuggable="true">
+    <property android:name="android.window.PROPERTY_XR_ACTIVITY_START_MODE" android:value="XR_ACTIVITY_START_MODE_FULL_SPACE_UNMANAGED"/>
+    <property android:name="android.window.PROPERTY_XR_BOUNDARY_TYPE_RECOMMENDED" android:value="XR_BOUNDARY_TYPE_NO_RECOMMENDATION"/>
+    <uses-native-library android:name="libopenxr.google.so" android:required="false"/>
     <meta-data android:name="pvr.app.type" android:value="vr"/> <!-- Pico -->
     <meta-data android:name="com.samsung.android.vr.application.mode" android:value="vr_only"/>
     <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|questpro|quest3|quest3s"/>

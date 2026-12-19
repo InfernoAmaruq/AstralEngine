@@ -1055,6 +1055,14 @@ bool lovrGraphicsIsInitialized(void) {
   return state.initialized;
 }
 
+void lovrGraphicsInitWorker(void) {
+  initAllocator(&thread.stack, 1 << 22);
+}
+
+void lovrGraphicsDestroyWorker(void) {
+  lovrFree(thread.stack.memory);
+}
+
 void lovrGraphicsResize(void) {
   state.resized = true;
 }
@@ -3385,6 +3393,7 @@ bool lovrGraphicsCompileShader(ShaderSource* stages, ShaderSource* outputs, uint
       }
 
       size_t cursor = 0;
+      printf("ALLOCATE SHADER SIZE: %d\n",(int)totalLength+1);
       code = allocate(&thread.stack, totalLength + 1);
       for (size_t i = 0; i < COUNTOF(strings); i++) {
         memcpy(code + cursor, strings[i], lengths[i]);
@@ -9949,6 +9958,7 @@ static void initAllocator(Allocator* allocator, size_t size) {
 }
 
 static void* allocate(Allocator* allocator, size_t size) {
+  printf("graphics.c alloc\n");
   if (size == 0) {
     return NULL;
   }

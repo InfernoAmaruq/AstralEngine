@@ -162,32 +162,13 @@ static void onEvent(os_event* event) {
       lovrEventPush((Event) {
         .type = EVENT_CONTROLLER_BUTTON,
         .data.controllerButton.jid = event->jid,
-        .data.controllerButton.state = event->jButtonState;
-        .data.controllerButton.button = event->jButton;
+        .data.controllerButton.state = event->jButtonState,
+        .data.controllerButton.button = event->jButton
       });
       break;
 #endif
   }
 }
-
-#ifdef LOVR_ENABLE_CONTROLLER
-static void onControllerChanged(int jid, bool connected) {
-    lovrEventPush((Event){
-        .type = EVENT_CONTROLLER_CHANGED,
-        .data.controllerChanged.state = connected,
-        .data.controllerChanged.jid = jid
-    });
-}
-
-static void onControllerButton(int jid, int button, bool newState) {
-    lovrEventPush((Event){
-        .type = EVENT_CONTROLLER_BUTTON,
-        .data.controllerButton.jid = jid,
-        .data.controllerButton.button = button,
-        .data.controllerButton.state = newState
-    });
-}
-#endif
 
 bool lovrSystemInit(void) {
   if (!lovrModuleAcquire(&ref)) return true;

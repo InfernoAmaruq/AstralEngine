@@ -2617,11 +2617,9 @@ static void lovrTextureUpload(void* arg) {
   uint32_t layerSizes[16];
   uint32_t levelCount = lovrImageGetLevelCount(info->images[0]);
 
-  void* stack[32];
-  void** data = stack;
-  if (levelCount * info->layers > COUNTOF(stack)) {
-    data = lovrMalloc(levelCount * info->layers * sizeof(void*));
-  }
+  size_t stack = stackPush(&thread.stack);
+
+  void** data = allocate(&thread.stack, levelCount * info->layers * sizeof(void*));
 
   for (uint32_t level = 0; level < levelCount; level++) {
     void** layers = &data[level * info->layers];
@@ -2655,7 +2653,8 @@ static void lovrTextureUpload(void* arg) {
   }
   lovrFree(texture->info.images);
   lovrRelease(texture, lovrTextureDestroy);
-  if (data != stack) lovrFree(data);
+
+  stackPop(&thread.stack, stack);
 }
 
 Texture* lovrTextureCreate(const TextureInfo* info) {

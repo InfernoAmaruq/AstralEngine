@@ -704,10 +704,9 @@ static gpu_barrier syncStream(Sync* sync, gpu_phase phase, gpu_cache cache);
 static void updateModelTransforms(Model* model, uint32_t nodeIndex, float* parent);
 static bool checkShaderFeatures(uint32_t* features, uint32_t count);
 static void onMessage(void* context, const char* message);
+static void lovrGraphicsToGraphicsDevice(GraphicsDevice* target, gpu_device_info* device);
 
 // Entry
-
-static void lovrGraphicsToGraphicsDevice(GraphicsDevice* target, gpu_device_info* device);
 
 static int selectGPUCallback(gpu_device_info* gd, uint32_t count, void* f, void* ud){
     selectGPU fn = (selectGPU) f;
@@ -3392,7 +3391,6 @@ bool lovrGraphicsCompileShader(ShaderSource* stages, ShaderSource* outputs, uint
       }
 
       size_t cursor = 0;
-      printf("ALLOCATE SHADER SIZE: %d\n",(int)totalLength+1);
       code = allocate(&thread.stack, totalLength + 1);
       for (size_t i = 0; i < COUNTOF(strings); i++) {
         memcpy(code + cursor, strings[i], lengths[i]);
@@ -7076,16 +7074,6 @@ void lovrPassDestroy(void* ref) {
 }
 
 void lovrPassReset(Pass* pass) {
-  // Free unused allocators, now that their memory is unused
-  while (pass->allocator->next) {
-    Allocator* allocator = pass->allocator->next;
-    pass->allocator->next = allocator->next;
-    lovrFree(allocator->memory);
-    lovrFree(allocator);
-  }
-
-  pass->allocator->cursor = 0;
-
   // Chain all of the full buffers onto the end of the freelist, since they are now unreferenced
   if (pass->buffers.current && pass->buffers.current->next) {
     recycleBlocks(&pass->buffers, pass->buffers.current->next);
@@ -7128,6 +7116,17 @@ void lovrPassReset(Pass* pass) {
       }
     }
   }
+
+  // Free unused allocators, now that their memory is unused
+
+  while (pass->allocator->next) {
+    Allocator* allocator = pass->allocator->next;
+    pass->allocator->next = allocator->next;
+    lovrFree(allocator->memory);
+    lovrFree(allocator);
+  }
+
+  pass->allocator->cursor = 0;
 
   pass->access[ACCESS_RENDER] = NULL;
   pass->access[ACCESS_COMPUTE] = NULL;
@@ -9957,7 +9956,6 @@ static void initAllocator(Allocator* allocator, size_t size) {
 }
 
 static void* allocate(Allocator* allocator, size_t size) {
-  printf("graphics.c alloc\n");
   if (size == 0) {
     return NULL;
   }

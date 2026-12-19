@@ -426,9 +426,7 @@ Blob* lovrImageEncode(Image* image) {
 
   // IHDR
   memcpy(data, (uint8_t[4]) { 0, 0, 0, sizeof(header) }, 4);
-  if(!data){
-    return NULL;
-  }
+  if(!data) return NULL; // annoying GCC calls line before an overflow, which it is not
   memcpy(data + 4, "IHDR", 4);
   memcpy(data + 8, header, sizeof(header));
   crc = lovrDataCRC32(data + 4, 4 + sizeof(header));

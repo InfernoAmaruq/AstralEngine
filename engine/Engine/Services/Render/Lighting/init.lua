@@ -70,9 +70,9 @@ Lighting.AddLight = function(LightEntity, EarlyLightComponent)
 
     if Lighting.Shadowmap then
         if CastShadow then
-            Lighting.Shadowmap.Add(LightEntity, LC, Tab)
+            --Lighting.Shadowmap.Add(LightEntity, LC, Tab)
         else
-            Lighting.Shadowmap.Remove(LightEntity, Tab)
+            --Lighting.Shadowmap.Remove(LightEntity, Tab)
         end
     end
 
@@ -109,7 +109,7 @@ Lighting.RemoveLight = function(LightEntity)
     LightBuffer:setData(CacheTable, 1, 1, LightCount)
 
     if Lighting.Shadowmap then
-        Lighting.Shadowmap.Remove(LightEntity)
+       -- Lighting.Shadowmap.Remove(LightEntity)
     end
 end
 

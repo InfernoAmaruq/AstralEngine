@@ -52,8 +52,10 @@ uniform bool DoDOF;
 uniform vec4 DOFData;
 uniform float DOFFadeDist;
 
-#define DEPTH_SAMPLES 4
-uniform sampler2DMS Depth_Tex;
+uniform sampler2DMS Depth_Tex_MS;
+uniform sampler2D Depth_Tex;
+uniform uint DepthSamples;
+
 uniform float CamNear;
 
 #define DOF_BLUR_RADIUS 5
@@ -64,13 +66,20 @@ vec4 lovrmain(){
     vec4 CurrentColor;
 
     ivec2 IUV = ivec2(UV * Resolution);
+
     float d = 0;
-    for (int i = 0; i < DEPTH_SAMPLES; ++i){
-        d += texelFetch(Depth_Tex,IUV,i).r * .25;
+
+    if (DepthSamples > 1)
+      d = texelFetch(Depth_Tex, IUV, 0).r;
+    else {
+      for (int i = 0; i < DepthSamples; ++i){
+        d += texelFetch(Depth_Tex_MS,IUV,i).r / DepthSamples;
+      }
     }
-    float ld = (CamNear / (d));
 
     if (DoDOF){
+        float ld = (CamNear / (d));
+
         float focusRadius = DOFData.x;
         float focusDistance = DOFData.y;
         float nearIntensity = DOFData.z;

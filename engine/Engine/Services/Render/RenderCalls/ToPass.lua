@@ -9,8 +9,8 @@ Renderer.Late[#Renderer.Late + 1] = function()
         if not Pass then return end
         Pass:reset()
         Pass:setDepthWrite(false)
-        Pass:setSampler(CoreCamera[46] and "nearest" or "linear")
-        Pass:fill(CoreCamera[1])
+        Pass:setSampler(CoreCamera.NearestSampling and "nearest" or "linear")
+        Pass:fill(CoreCamera.__reg.Texture)
     end
 
     Renderer.SetPrimaryCamera = function(Camera)

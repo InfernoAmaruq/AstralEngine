@@ -1,51 +1,47 @@
-uniform sampler2DMS OIT_TexSolid;
-uniform sampler2DMS OIT_TexTransparent;
-uniform sampler2DMS OIT_TexReveal;
-uniform sampler2DMS OIT_TexDepth;
-uniform sampler2DMS OIT_TexNormal;
+#define DEF_UNIFORM(type)\
+  uniform type TexSolid;\
+  uniform type TexTransparent;\
+  uniform type TexReveal;\
+  uniform type TexDepth;\
+  uniform type TexNormal;
 
-const int Samples = 4;
+#ifdef SHADER_IS_MS
 
-vec3 OIT_ResolveRGB(sampler2DMS InputSampler, ivec2 UV){
-    vec3 AccumColor = vec3(0.0);
-    for (int i = 0; i < Samples; ++i){
-        AccumColor += texelFetch(InputSampler,UV,i).rgb * 0.25;
+DEF_UNIFORM(sampler2DMS)
+uniform uint samples;
+
+vec4 ResolveMS(sampler2DMS InputSampler, ivec2 UV){
+    vec4 AccumColor = vec4(0.0);
+    for (int i = 0; i < samples; ++i){
+        AccumColor += texelFetch(InputSampler,UV,i) / samples;
     }
     return AccumColor;
 }
 
-vec4 OIT_GetColor(){
-    ivec2 iUV = ivec2(UV.xy * Resolution);
+#define ResolveTexture(t, uv) (ResolveMS(t, uv))
 
-    vec3 Solid = OIT_ResolveRGB(OIT_TexSolid,iUV);
-    vec3 Accum = OIT_ResolveRGB(OIT_TexTransparent,iUV);
-    vec2 Reveal = OIT_ResolveRGB(OIT_TexReveal,iUV).rg;
+#else
 
-    float Norm = max(Reveal.g, 1e-5);
-    vec3 TransColor = Accum / Norm;
-    float TransAlpha = 1.0 - exp(-Reveal.r);
+DEF_UNIFORM(sampler2D)
 
-    return vec4(Solid * (1.0 - TransAlpha) + TransColor * TransAlpha,1.0);
-}
+#define ResolveTexture(t, uv) (texelFetch(t,uv,0))
+
+#endif
 
 vec4 OIT_Unpack(inout float Depth, inout vec3 Normal){
+
     ivec2 iUV = ivec2(UV.xy * Resolution);
 
-    Normal = OIT_ResolveRGB(OIT_TexNormal,iUV) * 2 - 1;
-    Depth = OIT_ResolveRGB(OIT_TexDepth,iUV).r;
+    Normal = ResolveTexture(TexNormal,iUV).rgb * 2 - 1;
+    Depth = ResolveTexture(TexDepth,iUV).r;
 
-    vec3 Solid = OIT_ResolveRGB(OIT_TexSolid,iUV);
-    vec3 Accum = OIT_ResolveRGB(OIT_TexTransparent,iUV);
-    vec2 Reveal = OIT_ResolveRGB(OIT_TexReveal,iUV).rg;
+    vec3 Solid = ResolveTexture(TexSolid,iUV).rgb;
+    vec3 Accum = ResolveTexture(TexTransparent,iUV).rgb;
+    vec2 Reveal = ResolveTexture(TexReveal,iUV).rg;
 
     float Norm = max(Reveal.g, 1e-5);
     vec3 TransColor = Accum / Norm;
     float TransAlpha = 1.0 - exp(-Reveal.r);
 
     return vec4(Solid * (1.0 - TransAlpha) + TransColor * TransAlpha,1.0);
-}
-
-vec3 OIT_GetSolid(){
-  ivec2 iUI = ivec2(UV.xy * Resolution);
-  return vec3(0);
 }

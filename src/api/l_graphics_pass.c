@@ -199,7 +199,7 @@ static int l_lovrPassSetClear(lua_State* L) {
   LoadAction depthLoad = LOAD_CLEAR;
   float depthClear = 0.f;
 
-  if (lua_type(L, 2) == LUA_TNUMBER) {
+  if (lua_type(L, 2) == LUA_TNUMBER || lua_isuserdata(L,2) || lua_islightuserdata(L,2)) {
     loads[0] = LOAD_CLEAR;
     luax_readcolor(L, 2, clears[0]);
     for (uint32_t i = 1; i < COUNTOF(clears); i++) {

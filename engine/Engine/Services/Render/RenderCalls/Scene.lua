@@ -24,7 +24,10 @@ local ShaderService = GetService("ShaderService")
 --- > GRAPHICS SHADERS
 
 local SSAO_SAMPLES = 32
-local OITExtractShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/CameraComposite.glsl", { Flags = { SSAO_Samples = SSAO_SAMPLES } })
+local ExtractShaderData = { Flags = { SSAO_Samples = SSAO_SAMPLES }, Defines = { } }
+local OITExtractShader_NON_MS = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/CameraComposite.glsl", ExtractShaderData)
+ExtractShaderData.Defines.SHADER_IS_MS = true
+local OITExtractShader_MS     = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/CameraComposite.glsl", ExtractShaderData)
 
 local BlurShader = ShaderService.NewShader(Enum.ShaderType.Graphics, "fill", "Camera/BlurPass.glsl")
 
@@ -779,29 +782,31 @@ local function GetDrawFunc(IsSolid)
         for CamId = 1, CamCount do
             local EntId = Cameras[CamId]
             local Camera = CSCamera[EntId]
+            local CamReg = Camera.__reg
 
-            if Camera[48] then
-                local Pass = Camera[IsSolid and 32 or 33]
+            if Camera.Active then
+                local Pass = CamReg[IsSolid and "PassSolid" or "PassTransparent"]
 
-                local Projection = Camera[37]
+                local Projection = Camera.__Mat
                 local CamTransform = CSTransform[EntId]
                 local TransformMatrix = CamTransform[3]
-                local Culling = Camera[44] and "back"
+                local Culling = Camera.CullBackface and "back"
 
                 -- ASSIGN PASS VARIABLES
 
                 if IsSolid then
-                    Camera[31]:reset()
+                    CamReg.PassMain:reset()
                     Pass:reset()
-                    Camera[33]:reset()
+                    CamReg.PassTransparent:reset()
                 end
 
                 Pass:setViewPose(1, TransformMatrix)
                 Pass:setProjection(1, Projection)
                 Pass:setFaceCull(Culling)
-                local DoViewCull = Camera[45]
+                Pass:setDepthTest(">=")
+                local DoViewCull = Camera.CullView
 
-                local Planes = Camera[50]
+                local Planes = Camera.__FrustumPlanesBuffer
 
                 Pass:setViewCull(DoViewCull)
                 if DoViewCull then
@@ -963,21 +968,26 @@ function Renderer.Composite()
         local Entity = Cameras[CamId]
         local Camera = CSCamera[Entity]
 
-        local MainPass = Camera[31]
-        local CompositePass = Camera[34]
-        local BlurPassH = Camera[35]
-        local BlurPassV = Camera[36]
+        local CamReg = Camera.__reg
 
-        local SolidTexture = Camera[5]
-        local TransparentTexture = Camera[3]
-        local RevealTexture = Camera[7]
-        local DepthTexture = Camera[9]
+        local MainPass = CamReg.PassMain
+        local CompositePass = CamReg.PassComposite
+        local BlurPassH = CamReg.PassBlurH
+        local BlurPassV = CamReg.PassBlurV
 
-        local Projection = Camera[37]
+        local SolidTexture = CamReg.TextureSolid
+        local TransparentTexture = CamReg.TextureTransparent
+        local RevealTexture = CamReg.TextureReveal
+        local DepthTexture = CamReg.TextureDepth
+
+        local Projection = Camera.__Mat
         local InvProjection = mat4(Projection):invert()
         local ViewMatrix = mat4(CSTransform[Entity][3]):invert()
 
-        local Near = Camera[40]
+        local Near = CamReg.Near
+
+        local Samples = CamReg.Samples
+        local IsMS = Samples > 1
 
         -- FX
 
@@ -992,16 +1002,18 @@ function Renderer.Composite()
 
         -- COMPOSITION
         CompositePass:reset()
-        CompositePass:setShader(OITExtractShader)
-        CompositePass:setFaceCull()
+        CompositePass:setShader(IsMS and OITExtractShader_MS or OITExtractShader_NON_MS)
         CompositePass:setBlendMode("none")
 
         -- extract config
-        CompositePass:send("OIT_TexSolid", SolidTexture)
-        CompositePass:send("OIT_TexTransparent", TransparentTexture)
-        CompositePass:send("OIT_TexReveal", RevealTexture)
-        CompositePass:send("OIT_TexDepth", DepthTexture)
-        CompositePass:send("OIT_TexNormal", Camera[11])
+        if IsMS then
+          CompositePass:send("samples", Samples)
+        end
+        CompositePass:send("TexSolid", SolidTexture)
+        CompositePass:send("TexTransparent", TransparentTexture)
+        CompositePass:send("TexReveal", RevealTexture)
+        CompositePass:send("TexDepth", DepthTexture)
+        CompositePass:send("TexNormal", Camera.TextureNormal)
         CompositePass:send("CamNear", Near)
 
         -- fog
@@ -1037,18 +1049,26 @@ function Renderer.Composite()
         BlurPassH:setShader(BlurShader)
         BlurPassH:setSampler(BlurSampler)
 
+        BlurPassH:send("DepthSamples",Samples)
+        BlurPassV:send("DepthSamples",Samples)
+        if IsMS then
+          BlurPassH:send("Depth_Tex_MS", DepthTexture)
+          BlurPassV:send("Depth_Tex_MS", DepthTexture)
+        else
+          BlurPassH:send("Depth_Tex", DepthTexture)
+          BlurPassV:send("Depth_Tex", DepthTexture)
+        end
+
         BlurPassH:send("Horizontal", true)
         BlurPassV:send("Horizontal", false)
 
-        BlurPassH:send("AO_Tex", Camera[15])
+        BlurPassH:send("AO_Tex", CamReg.TextureAO)
         BlurPassH:send("DoBloom", DoBloom)
-        BlurPassH:send("Color_Tex", Camera[13])
+        BlurPassH:send("Color_Tex", CamReg.TextureComposite)
 
         BlurPassH:send("CamNear", Near)
-        BlurPassH:send("Depth_Tex", DepthTexture)
 
         BlurPassV:send("CamNear", Near)
-        BlurPassV:send("Depth_Tex", DepthTexture)
 
         BlurPassH:send("DoDOF", DoDOF)
         BlurPassV:send("DoDOF", DoDOF)
@@ -1066,20 +1086,20 @@ function Renderer.Composite()
         if DoBloom then
             local Size, Strength = BloomData.Size, BloomData.Strength
 
-            BlurPassH:send("Bloom_Tex", Camera[17])
+            BlurPassH:send("Bloom_Tex", CamReg.TextureBloom)
             BlurPassH:send("BloomSize", Size)
             BlurPassH:send("BloomStrength", Strength)
 
             BlurPassV:send("BloomSize", Size)
             BlurPassV:send("BloomStrength", Strength)
-            BlurPassV:send("Bloom_Tex", Camera[19])
+            BlurPassV:send("Bloom_Tex", CamReg.TextureBlurBloomH)
         end
 
         BlurPassH:fill()
 
         BlurPassV:send("Horizontal", false)
-        BlurPassV:send("AO_Tex", Camera[23])
-        BlurPassV:send("Color_Tex", Camera[27])
+        BlurPassV:send("AO_Tex", CamReg.TextureBlurAOH)
+        BlurPassV:send("Color_Tex", CamReg.TextureBlurColorH)
         BlurPassV:send("DoBloom", DoBloom)
         BlurPassV:fill()
 
@@ -1088,17 +1108,17 @@ function Renderer.Composite()
         MainPass:reset()
         MainPass:setShader(FinalShader)
 
-        MainPass:send("ColorTex", Camera[29])
-        MainPass:send("AO", Camera[25])
+        MainPass:send("ColorTex", CamReg.TextureBlurColorV)
+        MainPass:send("AO", CamReg.TextureBlurAOV)
         MainPass:send("DoBloom", DoBloom)
-        MainPass:send("Bloom", Camera[21])
+        MainPass:send("Bloom", CamReg.TextureBlurBloomV)
 
         local Env = CSEnv[Entity]
         MainPass:send("gamma", Env and Env[12] or 1)
         MainPass:send("exposure", Env and Env[13] or 1)
         MainPass:send("saturation", Env and Env[14] or 1)
 
-        MainPass:fill(Camera[29])
+        MainPass:fill(CamReg.TextureBlurColorV)
     end
 end
 

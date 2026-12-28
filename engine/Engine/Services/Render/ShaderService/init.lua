@@ -166,6 +166,11 @@ function ShaderService.NewShader(Type, Shader1, Shader2, Data)
         local DefineVertex = Defines and Defines.Vertex
         local DefineFragment = Defines and Defines.Fragment
 
+        if (not DefineVertex and not DefineFragment) then
+          DefineVertex = Defines
+          DefineFragment = Defines
+        end
+
         local CodeVertex = GetShaderCode(Shader1, DefineVertex, Caller)
         local CodeFragment
         if NoShader2 then

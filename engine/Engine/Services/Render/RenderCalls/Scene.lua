@@ -818,7 +818,7 @@ local function GetDrawFunc(IsSolid)
 
                 if IsTransparent then
                     Pass:setDepthWrite(false)
-                    Pass:setDepthTest(">=")
+                    Pass:setDepthTest(">")
                     Pass:setBlendMode(1, "add", "premultiplied")
                     Pass:setBlendMode(2, "add", "premultiplied")
                 end

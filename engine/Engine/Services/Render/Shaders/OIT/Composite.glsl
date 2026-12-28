@@ -28,6 +28,8 @@ DEF_UNIFORM(sampler2D)
 
 #endif
 
+#define ResolveTexel(t, uv) (texelFetch(t,uv,0))
+
 vec4 OIT_Unpack(inout float Depth, inout vec3 Normal){
 
     ivec2 iUV = ivec2(UV.xy * Resolution);

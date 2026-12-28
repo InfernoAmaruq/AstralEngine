@@ -31,7 +31,7 @@ void SSAO_GetValue(vec3 normal, float mul){
 
   ivec2 iUV = ivec2(UV * texSize);
 
-  float depth = LIN(ResolveTexture(TexDepth,iUV).r);
+  float depth = LIN(ResolveTexel(TexDepth,iUV).r);
 
   vec3 P = ReconstructViewPos(UV, depth);
   vec3 N = normalize(mat3(ViewMatrix) * normal);
@@ -55,7 +55,7 @@ void SSAO_GetValue(vec3 normal, float mul){
     
     ivec2 sampleiUV = ivec2(sampleUV * texSize);
 
-    float sceneDepth = LIN(ResolveTexture(TexDepth, sampleiUV).r);
+    float sceneDepth = LIN(ResolveTexel(TexDepth, sampleiUV).r);
     float sceneZ = ReconstructViewPos(sampleUV, sceneDepth).z;
 
     float rangeCheck = smoothstep(0.0, 1.0, SSAO_Radius / abs(P.z - sceneZ));

@@ -5,6 +5,8 @@ local Scheduler = GetService "Scheduler" -- we need scheduler since camera const
 local NewTexture = lovr.graphics.newTexture
 local NewPass = lovr.graphics.newPass
 
+local MaxSamples = lovr.graphics.getLimits().textureSamples
+
 -- CONSTS
 
 local PASS_PRIORITY_GEOM = 10000
@@ -141,6 +143,7 @@ local function RebuildMSTextures(t,w,h)
 end
 
 local TempCanvas = {}
+local TempClear = { {0,0,0,0}, depth = nil }
 local DepthDat = { readonly = false, texture = nil }
 local function RebuildCanvases(t)
   local Samples = t.Samples
@@ -181,6 +184,16 @@ local function RebuildCanvases(t)
   TempCanvas[2] = t.TextureBlurAOV
   TempCanvas[3] = t.TextureBlurBloomV
   t.PassBlurV:setCanvas(TempCanvas)
+
+  local R,G,B,A = t.__own.__ClearColor:unpack()
+  TempClear[1][1] = R
+  TempClear[1][2] = G
+  TempClear[1][3] = B
+  TempClear[1][4] = A
+  t.PassSolid:setClear(TempClear)
+  TempClear.depth = false
+  t.PassTransparent:setClear(TempClear)
+  TempClear.depth = nil
 end
 
 local function DefaultRebuild(self,w,h)
@@ -274,11 +287,16 @@ local function NewIndex(self,k,v)
       self:RebuildCallback(v.x, v.y)
     end
   elseif k == "Samples" then
+
+    if (math.frexp(v) ~= 0.5 --[[pow of 2 check]] or v < 1 or v > MaxSamples) then
+      AstralEngine.Error("Invalid sample count provided. Must be between 1 and "..MaxSamples.." and must be a power of two. Got: "..v, "CAMERA", 2)
+    end
+
     rawset(self.__reg,k,v)
     RebuildMSTextures(self.__reg, self.__reg.Texture:getDimensions())
     RebuildCanvases(self.__reg)
   elseif k == "ProjectionMatrix" then
-    -- SET PROJ TYPE TO 'other'
+    self.__Mat:set(v)
     self.__reg.ProjectionType = CAMERA_PROJECTION.Other
   end
 end
@@ -313,6 +331,10 @@ function Camera.New(Input, Entity)
   local Far = Input.Far or 0
   local FieldOfView = Input.FieldOfView or 70
   local Samples = Input.Samples or 4
+
+  if (math.frexp(Samples) ~= 0.5 --[[pow of 2 check]] or Samples < 1 or Samples > MaxSamples) then
+    AstralEngine.Error("Invalid sample count provided. Must be between 1 and "..MaxSamples.." and must be a power of two. Got: "..Samples, "CAMERA", 4)
+  end
 
   local Proj, ProjType = Input.Projection or nil, Input.ProjectionType
 
@@ -357,9 +379,6 @@ function Camera.New(Input, Entity)
     __reg = Reg,
     __FrustumPlanesBuffer = lovr.graphics.newBuffer(FRUSTUM_BUFFER_FORMAT, 6)
   }
-
-  Reg.PassSolid:setClear({{self.__ClearColor:unpack()}, {0,0,0,0}})
-  Reg.PassTransparent:setClear({{0,0,0,0},{0,0,0,0}, depth = false})
 
   Reg.__own = self
 

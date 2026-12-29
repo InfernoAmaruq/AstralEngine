@@ -1,7 +1,7 @@
 local Component = GetService("Component")
 
 local SkyboxImg = lovr.data.newImage(1,1)
-SkyboxImg:setPixel(0,0,1,1,1,1)
+SkyboxImg:setPixel(0,0,1,1,1,0)
 local EmptySkybox = AstralEngine.Graphics.NewTexture({SkyboxImg, SkyboxImg, SkyboxImg, SkyboxImg, SkyboxImg, SkyboxImg})
 SkyboxImg:release()
 

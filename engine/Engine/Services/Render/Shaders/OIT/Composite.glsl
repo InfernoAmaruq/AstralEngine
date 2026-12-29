@@ -8,12 +8,13 @@
 #ifdef SHADER_IS_MS
 
 DEF_UNIFORM(sampler2DMS)
-uniform uint samples;
 
 vec4 ResolveMS(sampler2DMS InputSampler, ivec2 UV){
     vec4 AccumColor = vec4(0.0);
-    for (int i = 0; i < samples; ++i){
-        AccumColor += texelFetch(InputSampler,UV,i) / samples;
+    const int s = textureSamples(InputSampler);
+    const float mul = 1.f / float(s);
+    for (int i = 0; i < s; ++i){
+        AccumColor += texelFetch(InputSampler,UV,i) * mul;
     }
     return AccumColor;
 }

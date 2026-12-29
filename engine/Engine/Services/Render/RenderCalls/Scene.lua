@@ -1006,9 +1006,6 @@ function Renderer.Composite()
         CompositePass:setBlendMode("none")
 
         -- extract config
-        if IsMS then
-          CompositePass:send("samples", Samples)
-        end
         CompositePass:send("TexSolid", SolidTexture)
         CompositePass:send("TexTransparent", TransparentTexture)
         CompositePass:send("TexReveal", RevealTexture)

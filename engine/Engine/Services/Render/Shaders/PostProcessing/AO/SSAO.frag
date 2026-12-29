@@ -8,7 +8,7 @@ layout(constant_id = 101) const int SSAO_Samples = 16;
 layout(constant_id = 102) const float SSAO_Bias = 0.025;
 layout(constant_id = 103) const float SSAO_Radius = 0.35;
 layout(constant_id = 104) const float SSAO_Color_Floor = 0;
-layout(constant_id = 105) const float SSAO_Color_Strength = 1.3;
+layout(constant_id = 105) const float SSAO_Color_Strength = 1;
 
 uniform sampler2D SSAO_Noise;
 layout(std140) buffer readonly SSAO_Kernel { vec4 Kernel[SSAO_Samples]; };

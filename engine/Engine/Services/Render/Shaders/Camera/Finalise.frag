@@ -14,8 +14,6 @@ vec4 lovrmain(){
 
     float ao = getPixel(AO,UV).r;
 
-    return vec4(c,1);
-
     c *= ao;
 
     if (DoBloom){

@@ -1,1 +1,3 @@
-- Mesh render target doesnt work with Stack_Both mask
+ - move AO and blur to compute shaders /w shared memory
+ - check textures on load and see if they are have alpha or not
+ - add blend modes for materials

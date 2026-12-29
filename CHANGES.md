@@ -78,6 +78,10 @@ dev
 - Fix issues with `lovr.graphics.compileShader`.
 - Fix crash when drawing skinned models with no skinned vertices.
 - Fix `lovr.mousemoved` to return correct mouse deltas when the mouse enters the window.
+- Fix issue where raytracers couldn't be sent to shader clones.
+- Fix crash when nothing is sent to a raytracer uniform.
+- Fix Model tangents.
+- Fix issue when passing `nil` to `Pass:setBlendState`.
 
 ### Deprecate
 

@@ -176,6 +176,8 @@ struct gpu_upload {
 
 typedef struct gpu_victim {
   struct gpu_victim* next;
+  gpu_memory* memory;
+  VkDeviceSize offset;
   VkObjectType type;
   uint32_t tick;
   void* handle;
@@ -305,7 +307,7 @@ enum { LINEAR, SRGB };
 
 static gpu_memory* allocate(gpu_memory_type type, VkMemoryRequirements info, VkDeviceSize* offset);
 static void release(gpu_memory* memory, VkDeviceSize offset);
-static void condemn(void* handle, VkObjectType type);
+static void condemn(void* handle, VkObjectType type, gpu_memory* memory, VkDeviceSize offset);
 static void expunge(uint64_t tick);
 static uint64_t getFinishedTick(void);
 static bool hasLayer(VkLayerProperties* layers, uint32_t count, const char* layer);
@@ -515,8 +517,7 @@ bool gpu_buffer_init(gpu_buffer* buffer, gpu_buffer_info* info) {
 
 void gpu_buffer_destroy(gpu_buffer* buffer) {
   if (!buffer->memory) return;
-  condemn(buffer->handle, VK_OBJECT_TYPE_BUFFER);
-  release(buffer->memory, buffer->offset);
+  condemn(buffer->handle, VK_OBJECT_TYPE_BUFFER, buffer->memory, buffer->offset);
 }
 
 gpu_address gpu_buffer_get_address(gpu_buffer* buffer, uint32_t offset) {
@@ -648,7 +649,7 @@ bool gpu_tree_init(gpu_tree* tree, gpu_tree_info* info) {
 }
 
 void gpu_tree_destroy(gpu_tree* tree) {
-  condemn(tree->handle, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR);
+  condemn(tree->handle, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, NULL, 0);
   state.config.fnFree(tree->geometries);
   state.config.fnFree(tree->ranges);
   gpu_buffer_destroy(&tree->buffer);
@@ -888,11 +889,10 @@ bool gpu_texture_init_view(gpu_texture* texture, gpu_texture_view_info* info) {
 }
 
 void gpu_texture_destroy(gpu_texture* texture) {
-  condemn(texture->view, VK_OBJECT_TYPE_IMAGE_VIEW);
+  condemn(texture->view, VK_OBJECT_TYPE_IMAGE_VIEW, NULL, 0);
   if (texture->imported) return;
   if (!texture->memory) return;
-  condemn(texture->handle, VK_OBJECT_TYPE_IMAGE);
-  release(texture->memory, texture->offset);
+  condemn(texture->handle, VK_OBJECT_TYPE_IMAGE, texture->memory, texture->offset);
 }
 
 bool gpu_texture_upload(gpu_texture* texture, gpu_upload_info* info) {
@@ -1426,7 +1426,7 @@ bool gpu_sampler_init(gpu_sampler* sampler, gpu_sampler_info* info) {
 }
 
 void gpu_sampler_destroy(gpu_sampler* sampler) {
-  condemn(sampler->handle, VK_OBJECT_TYPE_SAMPLER);
+  condemn(sampler->handle, VK_OBJECT_TYPE_SAMPLER, NULL, 0);
 }
 
 // Layout
@@ -1477,7 +1477,7 @@ bool gpu_layout_init(gpu_layout* layout, gpu_layout_info* info) {
 }
 
 void gpu_layout_destroy(gpu_layout* layout) {
-  condemn(layout->handle, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+  condemn(layout->handle, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, NULL, 0);
 }
 
 // Shader
@@ -1541,7 +1541,7 @@ void gpu_shader_destroy(gpu_shader* shader) {
   // The spec says it's safe to destroy shaders while still in use
   if (shader->handles[0]) vkDestroyShaderModule(state.device, shader->handles[0], NULL);
   if (shader->handles[1]) vkDestroyShaderModule(state.device, shader->handles[1], NULL);
-  condemn(shader->pipelineLayout, VK_OBJECT_TYPE_PIPELINE_LAYOUT);
+  condemn(shader->pipelineLayout, VK_OBJECT_TYPE_PIPELINE_LAYOUT, NULL, 0);
 }
 
 // Bundles
@@ -1619,7 +1619,7 @@ bool gpu_bundle_pool_init(gpu_bundle_pool* pool, gpu_bundle_pool_info* info) {
 }
 
 void gpu_bundle_pool_destroy(gpu_bundle_pool* pool) {
-  condemn(pool->handle, VK_OBJECT_TYPE_DESCRIPTOR_POOL);
+  condemn(pool->handle, VK_OBJECT_TYPE_DESCRIPTOR_POOL, NULL, 0);
 }
 
 void gpu_bundle_write(gpu_bundle** bundles, gpu_bundle_info* infos, uint32_t count) {
@@ -2072,7 +2072,7 @@ bool gpu_pipeline_init_graphics(gpu_pipeline* pipeline, gpu_program_info* progra
       return false;
     }
 
-    condemn(pipelineInfo.renderPass, VK_OBJECT_TYPE_RENDER_PASS);
+    condemn(pipelineInfo.renderPass, VK_OBJECT_TYPE_RENDER_PASS, NULL, 0);
   }
 
   VkResult result = vkCreateGraphicsPipelines(state.device, state.pipelineCache, 1, &pipelineInfo, NULL, &pipeline->handle);
@@ -2146,7 +2146,7 @@ bool gpu_pipeline_init_compute(gpu_pipeline* pipeline, gpu_program_info* program
 }
 
 void gpu_pipeline_destroy(gpu_pipeline* pipeline) {
-  condemn(pipeline->handle, VK_OBJECT_TYPE_PIPELINE);
+  condemn(pipeline->handle, VK_OBJECT_TYPE_PIPELINE, NULL, 0);
 }
 
 void gpu_pipeline_get_cache(void* data, size_t* size) {
@@ -2177,7 +2177,7 @@ bool gpu_tally_init(gpu_tally* tally, gpu_tally_info* info) {
 }
 
 void gpu_tally_destroy(gpu_tally* tally) {
-  condemn(tally->handle, VK_OBJECT_TYPE_QUERY_POOL);
+  condemn(tally->handle, VK_OBJECT_TYPE_QUERY_POOL, NULL, 0);
 }
 
 // Stream
@@ -2542,7 +2542,7 @@ void gpu_render_begin(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writ
 
     VkRenderPass renderPass;
     VK(vkCreateRenderPass2KHR(state.device, &passInfo, NULL, &renderPass), "vkCreateRenderPass2KHR") {} // Ignoring error
-    condemn(renderPass, VK_OBJECT_TYPE_RENDER_PASS);
+    condemn(renderPass, VK_OBJECT_TYPE_RENDER_PASS, NULL, 0);
 
     // Framebuffer
 
@@ -2588,7 +2588,7 @@ void gpu_render_begin(gpu_stream* stream, gpu_canvas* canvas, gpu_timestamp_writ
 
     VkFramebuffer framebuffer;
     VK(vkCreateFramebuffer(state.device, &framebufferInfo, NULL, &framebuffer), "vkCreateFramebuffer") {} // Ignoring error
-    condemn(framebuffer, VK_OBJECT_TYPE_FRAMEBUFFER);
+    condemn(framebuffer, VK_OBJECT_TYPE_FRAMEBUFFER, NULL, 0);
 
     // Do it!
 
@@ -3516,7 +3516,7 @@ bool gpu_init(gpu_config* config) {
       }
 
       // Sample counts
-      for (uint32_t i = 1; i <= 16; i++) {
+      for (uint32_t i = 1; i <= 16; i <<= 1) {
         VkPhysicalDeviceLimits* limits = &properties2.properties.limits;
         if (~limits->framebufferColorSampleCounts & i) continue;
         if (~limits->framebufferDepthSampleCounts & i) continue;
@@ -3945,8 +3945,7 @@ bool gpu_submit(gpu_stream** streams, uint32_t count, uint32_t tick) {
         }
       });
 
-      condemn(upload->buffer.handle, VK_OBJECT_TYPE_BUFFER);
-      release(upload->buffer.memory, upload->buffer.offset);
+      condemn(upload->buffer.handle, VK_OBJECT_TYPE_BUFFER, upload->buffer.memory, upload->buffer.offset);
     } else {
       vkCmdPipelineBarrier2KHR(stream->commands, &(VkDependencyInfoKHR) {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR,
@@ -4232,11 +4231,8 @@ static gpu_memory* allocate(gpu_memory_type type, VkMemoryRequirements info, VkD
   return NULL;
 }
 
+// Memory region must not be in use by GPU
 static void release(gpu_memory* memory, VkDeviceSize offset) {
-  if (!memory) {
-    return;
-  }
-
   gpu_allocator* allocator = &state.allocators[state.allocatorLookup[memory->type]];
 
   mtx_lock(&state.allocatorLock);
@@ -4244,11 +4240,10 @@ static void release(gpu_memory* memory, VkDeviceSize offset) {
   if (--memory->refs == 0) {
     // If the allocator manages this block, reset it, otherwise free the memory
     if (allocator->block == memory) {
-      gpu_alloc_entry* region = &allocator->regions[0];
-      region->allocated = false;
-      region->pageCount = allocator->pageCount;
+      allocator->regions->allocated = false;
+      allocator->regions->pageCount = allocator->pageCount;
     } else {
-      condemn(memory->handle, VK_OBJECT_TYPE_DEVICE_MEMORY);
+      vkFreeMemory(state.device, memory->handle, NULL);
       memory->handle = NULL;
     }
   } else if (allocator->block == memory) {
@@ -4266,9 +4261,8 @@ static void release(gpu_memory* memory, VkDeviceSize offset) {
       }
     }
 
-    // See if we can coalesce with the previous region. We have to loop
-    // through regions from the beginning because we don't know where the
-    // last region started
+    // See if we can coalesce with the previous region. We have to loop through regions from the
+    // beginning because we don't know where the last region started
     for (uint32_t i = 0; i < pageOffset; i += allocator->regions[i].pageCount) {
       gpu_alloc_entry* previousRegion = &allocator->regions[i];
       if (i + previousRegion->pageCount == pageOffset) {
@@ -4283,13 +4277,14 @@ static void release(gpu_memory* memory, VkDeviceSize offset) {
   mtx_unlock(&state.allocatorLock);
 }
 
-static void condemn(void* handle, VkObjectType type) {
+static void condemn(void* handle, VkObjectType type, gpu_memory* memory, VkDeviceSize offset) {
   if (!handle) return;
 
   gpu_morgue* morgue = &state.morgue;
-  gpu_victim* victim = morgue->pool;
 
   mtx_lock(&morgue->lock);
+
+  gpu_victim* victim = morgue->pool;
 
   if (victim) {
     morgue->pool = victim->next;
@@ -4298,6 +4293,8 @@ static void condemn(void* handle, VkObjectType type) {
   }
 
   victim->next = NULL;
+  victim->memory = memory;
+  victim->offset = offset;
   victim->type = type;
   victim->tick = state.tick + 1;
   victim->handle = handle;
@@ -4334,8 +4331,11 @@ static void expunge(uint64_t tick) {
       case VK_OBJECT_TYPE_RENDER_PASS: vkDestroyRenderPass(state.device, victim->handle, NULL); break;
       case VK_OBJECT_TYPE_FRAMEBUFFER: vkDestroyFramebuffer(state.device, victim->handle, NULL); break;
       case VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR: vkDestroyAccelerationStructureKHR(state.device, victim->handle, NULL); break;
-      case VK_OBJECT_TYPE_DEVICE_MEMORY: vkFreeMemory(state.device, victim->handle, NULL); break;
       default: LOG("Trying to destroy invalid Vulkan object type!"); break;
+    }
+
+    if (victim->memory) {
+      release(victim->memory, victim->offset);
     }
 
     morgue->head = victim->next;

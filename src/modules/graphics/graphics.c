@@ -655,6 +655,7 @@ static struct {
   Texture* defaultTexture;
   Texture* defaultNormalTexture;
   Texture* defaultMetalAndRoughTexture;
+  Raytracer* defaultRaytracer;
   Material* defaultMaterial;
   Sampler* defaultSamplers[2];
   _Atomic(Shader*) defaultShaders[DEFAULT_SHADER_COUNT];
@@ -883,6 +884,11 @@ bool lovrGraphicsInit(GraphicsConfig* config) {
 
   if (!state.defaultTexture || !state.defaultNormalTexture || !state.defaultMetalAndRoughTexture) goto fail;
 
+  if (state.features.rayQuery) {
+    state.defaultRaytracer = lovrRaytracerCreate(&(RaytracerInfo) { .capacity = 1 });
+    if (!state.defaultRaytracer) goto fail;
+  }
+
   // Default Material
 
   state.defaultMaterial = lovrMaterialCreate(NULL);
@@ -1002,6 +1008,7 @@ void lovrGraphicsDestroy(void) {
   lovrRelease(state.defaultTexture, lovrTextureDestroy);
   lovrRelease(state.defaultNormalTexture, lovrTextureDestroy);
   lovrRelease(state.defaultMetalAndRoughTexture, lovrTextureDestroy);
+  lovrRelease(state.defaultRaytracer, lovrRaytracerDestroy);
   lovrRelease(state.defaultMaterial, lovrMaterialDestroy);
   lovrRelease(state.defaultSamplers[0], lovrSamplerDestroy);
   lovrRelease(state.defaultSamplers[1], lovrSamplerDestroy);
@@ -4164,6 +4171,7 @@ Shader* lovrShaderClone(Shader* parent, ShaderFlag* flags, uint32_t count) {
   shader->bufferMask = parent->bufferMask;
   shader->textureMask = parent->textureMask;
   shader->samplerMask = parent->samplerMask;
+  shader->raytracerMask = parent->raytracerMask;
   shader->storageMask = parent->storageMask;
   shader->pushConstantSize = parent->pushConstantSize;
   shader->uniformSize = parent->uniformSize;
@@ -5776,7 +5784,7 @@ Model* lovrModelCreate(const ModelInfo* info) {
   if (meta->vertexCount > 0) {
     BufferInfo bufferInfo = {
       .format = (DataField[]) {
-        { .length = meta->vertexCount, .stride = sizeof(ModelVertex), .fieldCount = 5 },
+        { .length = meta->vertexCount, .stride = sizeof(ModelVertex), .fieldCount = 6 },
         { .name = "VertexPosition", .type = TYPE_F32x3, .offset = offsetof(ModelVertex, position) },
         { .name = "VertexNormal", .type = TYPE_SN10x3, .offset = offsetof(ModelVertex, normal) },
         { .name = "VertexUV", .type = TYPE_F32x2, .offset = offsetof(ModelVertex, uv) },
@@ -7268,9 +7276,12 @@ bool lovrPassSetCanvas(Pass* pass, Canvas* canvas) {
   lovrCheck(texture->height <= state.limits.renderSize[1], "Canvas height (%d) exceeds the renderSize limit of this GPU (%d)", texture->height, state.limits.renderSize[1]);
   lovrCheck(texture->layers <= state.limits.renderSize[2], "Canvas layer count (%d) exceeds the renderSize limit of this GPU (%d)", texture->layers, state.limits.renderSize[2]);
 
-  uint32_t samples = texture->samples > 1 ? texture->samples : MAX(canvas->samples, 1);
-  lovrCheck((samples & (samples - 1)) == 0, "Canvas sample count must be a power of 2");
-  lovrCheck(state.features.sampleCounts & samples, "This GPU does not support rendering to a canvas with this sample count (%d)", samples);
+  uint32_t samples = texture->samples;
+
+  if (samples == 1) {
+    while (samples < canvas->samples) samples <<= 1;
+    while (~state.features.sampleCounts & samples) samples >>= 1;
+  }
 
   for (uint32_t i = 0; i < 4 && color[i].texture; i++) {
     const TextureInfo* info = &color[i].texture->info;
@@ -7713,6 +7724,7 @@ void lovrPassSetBlendState(Pass* pass, uint32_t index, bool enable, BlendState c
   if (!enable) {
     pass->pipeline->dirty |= pass->pipeline->info.color[index].blend.enabled;
     memset(&pass->pipeline->info.color[index].blend, 0, sizeof(gpu_blend_state));
+    return;
   }
 
   gpu_blend_state* blend = &pass->pipeline->info.color[index].blend;
@@ -7878,6 +7890,9 @@ void lovrPassSetShader(Pass* pass, Shader* shader) {
               bindings[i].texture.object = state.defaultTexture->gpu;
               bindings[i].texture.sampler = state.defaultSamplers[FILTER_LINEAR]->gpu;
             }
+            break;
+          case GPU_SLOT_TREE:
+            bindings[i].tree = state.defaultRaytracer->gpu;
             break;
           default: break;
         }
